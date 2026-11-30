@@ -22,16 +22,31 @@ const {
 
 const DEFAULT_RULES = `# Project Review Rules
 
-These rules are sent to Claude on every "Review & Deploy". Edit freely — plain English works.
+<!--
+This project's review rules. They are applied on top of the standard rules shipped with the extension
+(run "Review & Deploy: View Standard Rules" to see them), and they override those rules for everyone
+working on this project. Commit this file so the whole team shares it.
+Text inside these comment markers is ignored.
 
-- All Apex classes must declare a sharing keyword (with sharing / inherited sharing).
-- SOQL in Apex must use WITH USER_MODE (or Security.stripInaccessible).
-- No SOQL or DML inside loops.
-- No hardcoded record IDs, org URLs or credentials.
-- Remove console.log / System.debug before deploying.
-- LWC must use SLDS styling hooks instead of hardcoded colors.
-- Every @AuraEnabled method that only reads data must be cacheable=true.
-- User-facing errors must be shown with a toast (lightning/platformShowToastEvent).
+There are three ways to override the standard rules:
+
+1. Replace a whole section. Use the same heading as a section in the standard rules.
+   Numbering and punctuation are ignored, so "## Naming & structure" replaces "## Part 3 — Naming & structure".
+   Everything under your heading replaces that section. A heading with nothing under it removes the section.
+
+2. Add or change individual rules. Write them above your first section heading, or under a heading that
+   doesn't match a standard section (for example "## Project rules"). Where one conflicts with a standard
+   rule, this project's rule wins.
+
+3. Set a severity (and optionally category) for an issue, under a "## Severity rules" heading.
+   One rule per line: - [severity] what to look for     or     - [severity | category] what to look for
+   Severity is critical, high, medium or low.
+
+Leave this file empty (or delete it) to use the standard rules as they are.
+Each developer can still override these rules for their own reviews in .review-deploy/rules.local.md.
+-->
+
+## Project rules
 `;
 
 // ---------------------------------------------------------------------------
@@ -76,6 +91,7 @@ function activate(context) {
       reviewAndDeploy(context, uri, uris)
     ),
     vscode.commands.registerCommand("reviewDeploy.editRules", () => editRules()),
+    vscode.commands.registerCommand("reviewDeploy.viewStandardRules", () => viewStandardRules()),
     vscode.commands.registerCommand("reviewDeploy.editOverrides", () => editOverrides()),
     vscode.commands.registerCommand("reviewDeploy.showBlocked", (uri) => showBlocked(context, uri)),
     // Same action, shown in the right-click menu only on blocked components (next to SFDX: Deploy)
@@ -115,6 +131,7 @@ function reviewSettings() {
     effort: c.get("effort"),
     rulesFile: c.get("rulesFile"),
     overrideRulesFile: c.get("overrideRulesFile"),
+    useStandardRules: c.get("useStandardRules") !== false,
     blockingSeverities: c.get("blockingSeverities") || [],
     maxFiles: c.get("maxFiles"),
     requireReview: c.get("requireReview"),
@@ -160,6 +177,21 @@ async function editRules() {
   vscode.window.showTextDocument(doc);
 }
 
+/** Open the standard rules shipped with the extension (read-only: edits would be lost on update). */
+async function viewStandardRules() {
+  if (!fs.existsSync(core.STANDARD_RULES_FILE)) {
+    return vscode.window.showErrorMessage("This version of the extension has no standard rules file.");
+  }
+  const uri = vscode.Uri.file(core.STANDARD_RULES_FILE);
+  await vscode.commands.executeCommand("markdown.showPreview", uri).then(undefined, async () => {
+    const doc = await vscode.workspace.openTextDocument(uri);
+    vscode.window.showTextDocument(doc, { preview: true });
+  });
+  if (!cfg().get("useStandardRules")) {
+    vscode.window.showInformationMessage("Standard rules are turned off for this workspace (reviewDeploy.useStandardRules).");
+  }
+}
+
 async function editOverrides() {
   const root = workspaceRoot();
   if (!root) return vscode.window.showErrorMessage("Open a workspace first.");
@@ -180,7 +212,8 @@ async function editOverrides() {
 const DEFAULT_OVERRIDES = `# My Rule Overrides
 
 <!--
-Your personal review rules. They override the team rules (.review-deploy/rules.md) in your reviews only.
+Your personal review rules. They override the standard rules and the project rules (.review-deploy/rules.md)
+in your reviews only.
 Keep this file out of source control so your teammates' reviews are unaffected.
 Text inside these comment markers is ignored.
 
@@ -893,6 +926,8 @@ function installCliGate(context) {
     fs.cpSync(src, dest, { recursive: true });
     // The hook runs the same review as the extension when a deploy includes unreviewed code.
     fs.copyFileSync(path.join(context.extensionPath, "review-core.js"), path.join(dest, "review-core.js"));
+    // review-core.js looks for the standard rules next to itself.
+    fs.cpSync(path.join(context.extensionPath, "rules"), path.join(dest, "rules"), { recursive: true });
     // oclif looks for TypeScript in every *linked* plugin and otherwise prints "Could not find
     // typescript" on every sf command. This plugin is plain JS with no tsconfig, so a placeholder
     // module is enough to keep sf output clean.
@@ -923,7 +958,11 @@ function refreshInstalledCliGate(context) {
   if (!fs.existsSync(path.join(dest, "package.json"))) return;
   const files = [
     [path.join(context.extensionPath, "sf-deploy-gate", "hooks", "prerun.js"), path.join(dest, "hooks", "prerun.js")],
-    [path.join(context.extensionPath, "review-core.js"), path.join(dest, "review-core.js")]
+    [path.join(context.extensionPath, "review-core.js"), path.join(dest, "review-core.js")],
+    [
+      path.join(context.extensionPath, "rules", "standard-rules.md"),
+      path.join(dest, "rules", "standard-rules.md")
+    ]
   ];
   try {
     for (const [from, to] of files) {

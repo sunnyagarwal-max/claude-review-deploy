@@ -41,7 +41,7 @@ Rules:
 - <rule_overrides> holds this developer's personal rules. They take precedence over <project_rules> and general best practices: where one conflicts with a project rule, follow the override and do not report violations of the project rule it replaces. Tag findings that come from an override with category "user_rule".
 - Order of precedence, highest first: <user_instructions>, <rule_overrides>, <project_rules>, general best practices.
 - Severity: critical = will break, leak data or hit limits in production; high = serious risk; medium = should fix soon; low = polish.
-- <severity_rules> lists checks the team or developer has given a fixed severity, each with an id in brackets such as [L1] or [T2]. Treat each one as a rule to check: report every place the code matches it, and set that finding's ruleId to the rule's id. The severity and category written next to the rule are applied automatically, so don't re-judge them. Other rules can still limit where a severity rule applies (for example "System.debug is allowed in test classes"). If more than one severity rule matches, use the L (developer) rule over the T (team) rule. For findings that don't come from a severity rule, set ruleId to "".
+- <severity_rules> lists checks the team or developer has given a fixed severity, each with an id in brackets such as [L1] or [T2]. Treat each one as a rule to check: report every place the code matches it, and set that finding's ruleId to the rule's id. The severity and category written next to the rule are applied automatically, so don't re-judge them. Other rules can still limit where a severity rule applies (for example "System.debug is allowed in test classes"). If more than one severity rule matches, use the L (developer) rule over the T (project) rule, and either over the S (standard) rule. For findings that don't come from a severity rule, set ruleId to "".
 - If the component is clean, return an empty findings list. Do not invent issues.
 - <dismissed_findings> lists findings the developer has already reviewed and rejected as not useful. Never report them again, nor the same issue reworded or at a shifted line number, and do not let them affect deployRecommendation.`;
 
@@ -183,7 +183,7 @@ const isBlank = (lines) => !lines.some((l) => l.trim());
  * - An override section whose heading matches a team section replaces that section (an empty one removes it).
  * - Everything else in the override file is sent as free-form overrides that win over conflicting team rules.
  */
-function mergeRules(teamText, overrideText) {
+function mergeRules(teamText, overrideText, replacedBy = "the developer's personal rules") {
   const result = { rules: teamText, overrides: "", replaced: [], removed: [] };
   const override = parseSections(stripComments(overrideText || ""));
   if (isBlank(override.lines)) return result;
@@ -205,7 +205,7 @@ function mergeRules(teamText, overrideText) {
         title: th.title,
         lines: isBlank(body)
           ? []
-          : [team.lines[th.line], "", "(This section has been replaced by the developer's personal rules.)", ...body]
+          : [team.lines[th.line], "", `(This section has been replaced by ${replacedBy}.)`, ...body]
       });
     }
   }
@@ -231,18 +231,54 @@ function mergeRules(teamText, overrideText) {
   return result;
 }
 
-/** The rules for a review: team rules merged with the current developer's overrides. */
-function loadRules(root, { rulesFile, overrideRulesFile } = {}) {
+/** Standard rules shipped with the extension (also copied next to review-core.js for the sf CLI gate). */
+const STANDARD_RULES_FILE = path.join(__dirname, "rules", "standard-rules.md");
+
+/**
+ * The rules for a review, in three layers (later layers win):
+ *   1. the standard rules shipped with the extension (rules/standard-rules.md)
+ *   2. the project's rules file (.review-deploy/rules.md), which overrides the standard rules
+ *   3. the current developer's personal overrides (.review-deploy/rules.local.md)
+ * Layers 2 and 3 override the same way: a section with a matching heading replaces that section
+ * (an empty one removes it); other text is added and wins over conflicting rules.
+ */
+function loadRules(root, { rulesFile, overrideRulesFile, useStandardRules = true } = {}) {
   const teamPath = resolveRulesPath(root, rulesFile);
   const overridePath = resolveRulesPath(root, overrideRulesFile);
-  // Severity rules are pulled out of both files and enforced by the extension, not merged as prose.
+  // Severity rules are pulled out of every file and enforced by the extension, not merged as prose.
+  const std = extractSeverityRules(useStandardRules ? readIfExists(STANDARD_RULES_FILE) : "", "S");
   const team = extractSeverityRules(readIfExists(teamPath), "T");
   const mine = extractSeverityRules(readIfExists(overridePath), "L");
-  const merged = mergeRules(team.text, mine.text);
-  merged.severityRules = [...mine.rules, ...team.rules];
-  merged.invalidSeverityRules = [...mine.invalid, ...team.invalid];
+
+  // Project rules on top of the standard rules.
+  let projectRules = team.text;
+  let project = { replaced: [], removed: [], overrides: "" };
+  const hasStandard = !isBlank(std.text.split(/\r?\n/)) || std.rules.length > 0;
+  if (hasStandard) {
+    project = mergeRules(std.text, team.text, "this project's rules");
+    projectRules = project.rules;
+    if (project.overrides) {
+      projectRules +=
+        "\n\n## Project-specific rules\n\n" +
+        "(From this project's rules file. Where one of these conflicts with a standard rule above, this one wins.)\n\n" +
+        project.overrides;
+    }
+  }
+
+  // Personal overrides on top of both.
+  const merged = mergeRules(projectRules, mine.text);
+  merged.severityRules = [...mine.rules, ...team.rules, ...std.rules];
+  merged.invalidSeverityRules = [...mine.invalid, ...team.invalid, ...std.invalid];
   merged.overridePath =
     merged.overrides || merged.replaced.length || merged.removed.length || mine.rules.length ? overridePath : undefined;
+  merged.standard = hasStandard;
+  merged.projectPath = teamPath && fs.existsSync(teamPath) ? teamPath : undefined;
+  merged.project = {
+    replaced: project.replaced,
+    removed: project.removed,
+    added: Boolean(project.overrides),
+    severityRules: team.rules.length
+  };
   return merged;
 }
 
@@ -254,16 +290,35 @@ function severityRulesBlock(severityRules) {
     .join("\n");
 }
 
-/** One line describing which personal overrides a review used. */
+/** One line describing which rule layers (and which overrides) a review used. */
 function describeRules(rules) {
-  if (!rules || !rules.overridePath) return "Team rules only";
-  const parts = [];
-  if (rules.replaced.length) parts.push(`replaced sections: ${rules.replaced.join(", ")}`);
-  if (rules.removed.length) parts.push(`removed sections: ${rules.removed.join(", ")}`);
-  if (rules.overrides) parts.push("additional personal rules");
-  const mySeverity = (rules.severityRules || []).filter((r) => r.id.startsWith("L")).length;
-  if (mySeverity) parts.push(`${mySeverity} severity rule${mySeverity === 1 ? "" : "s"}`);
-  return `Team rules + personal overrides from ${path.basename(rules.overridePath)} (${parts.join("; ")})`;
+  if (!rules) return "Team rules only";
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const layers = [];
+
+  if (rules.standard) layers.push("Standard rules");
+  if (rules.projectPath) {
+    const p = rules.project || {};
+    const parts = [];
+    if (rules.standard) {
+      if (p.replaced && p.replaced.length) parts.push(`replaced sections: ${p.replaced.join(", ")}`);
+      if (p.removed && p.removed.length) parts.push(`removed sections: ${p.removed.join(", ")}`);
+      if (p.added) parts.push("additional project rules");
+    }
+    if (p.severityRules) parts.push(plural(p.severityRules, "severity rule"));
+    const label = rules.standard ? "project overrides" : "Project rules";
+    layers.push(`${label} from ${path.basename(rules.projectPath)}${parts.length ? ` (${parts.join("; ")})` : ""}`);
+  }
+  if (rules.overridePath) {
+    const parts = [];
+    if (rules.replaced.length) parts.push(`replaced sections: ${rules.replaced.join(", ")}`);
+    if (rules.removed.length) parts.push(`removed sections: ${rules.removed.join(", ")}`);
+    if (rules.overrides) parts.push("additional personal rules");
+    const mySeverity = (rules.severityRules || []).filter((r) => r.id.startsWith("L")).length;
+    if (mySeverity) parts.push(plural(mySeverity, "severity rule"));
+    layers.push(`personal overrides from ${path.basename(rules.overridePath)} (${parts.join("; ")})`);
+  }
+  return layers.length ? layers.join(" + ") : "No rules files (built-in best practices only)";
 }
 
 
@@ -465,6 +520,7 @@ const DEFAULT_SETTINGS = {
   effort: "high",
   rulesFile: ".review-deploy/rules.md",
   overrideRulesFile: ".review-deploy/rules.local.md",
+  useStandardRules: true,
   blockingSeverities: ["critical", "high", "medium"],
   maxFiles: 60,
   requireReview: true,
@@ -768,7 +824,7 @@ module.exports = {
   CancelledError, TEXT_EXTENSIONS, SYSTEM_PROMPT, REVIEW_SCHEMA, SEVERITIES, GATE_FILE, FI_START, FI_END,
   DEFAULT_SETTINGS, CODE_TYPES,
   extractSeverityRules, applySeverityRules, resolveRulesPath, readIfExists, parseSections, mergeRules,
-  loadRules, severityRulesBlock, describeRules,
+  STANDARD_RULES_FILE, loadRules, severityRulesBlock, describeRules,
   componentOf, collectFiles, claudeExecutable, buildUserMessage, findingKey, runReview, blockingFindings,
   relPath, isInside, normPath,
   saveProjectSettings, loadProjectSettings,

@@ -12,7 +12,8 @@ Reviews a Salesforce component with Claude **before** you deploy it. Click the b
 3. You can type extra instructions for this run, for example "focus on bulk performance". Press Enter to skip.
 4. Claude reviews the code against:
    - built-in Salesforce best practices (security, governor limits, performance, LWC/Apex patterns, accessibility)
-   - your team rules in [`.review-deploy/rules.md`](../.review-deploy/rules.md)
+   - the standard rules shipped with the extension in [`rules/standard-rules.md`](rules/standard-rules.md)
+   - the project's rules in `.review-deploy/rules.md`, if the project has any. They override the standard rules. See [Standard rules and project rules](#standard-rules-and-project-rules).
    - your personal rule overrides, if you have any. See [Overriding team rules](#overriding-team-rules).
    - the instructions you typed
 5. A results panel shows the verdict and each optimization: severity, file:line (click to jump there), and the fix. Click an optimization to expand it and see the exact code change:
@@ -33,6 +34,29 @@ Reviews a Salesforce component with Claude **before** you deploy it. Click the b
    - **JSON** (`.json`): the raw findings, for scripts or CI
 
    The default file name is `<component>-review-<yyyymmdd-hhmm>.pdf`, saved in the workspace root. In PDF and HTML reports, every finding is shown expanded. Each report includes the date, model, verdict, deploy-gate status and severity counts, then the list of findings with their fixes and sample code, the dismissed findings, the files reviewed, and your instructions for that run.
+
+## Standard rules and project rules
+
+Rules come in three layers. Each layer overrides the one before it:
+
+| Layer | File | Who it applies to |
+|---|---|---|
+| 1. Standard rules | `rules/standard-rules.md`, shipped inside the extension | Every project |
+| 2. Project rules | `.review-deploy/rules.md` in the Salesforce project (commit it) | Everyone working on that project |
+| 3. Personal overrides | `.review-deploy/rules.local.md` (not committed) | Only you |
+
+A project with no `rules.md` is reviewed against the standard rules as they are. To customise them for a project:
+
+1. Run **Review & Deploy: View Standard Rules** to see the standard rules and their section headings.
+2. Run **Review & Deploy: Edit Project Review Rules**. This creates `.review-deploy/rules.md` with instructions.
+3. Add only what differs from the standard rules. Overriding works the same way as personal overrides (below):
+   - a section with the same heading as a standard section replaces it, and an empty one removes it
+   - other rules are added, and win over conflicting standard rules
+   - a `## Severity rules` section sets severities. Project severity rules win over standard ones.
+
+To skip the standard rules in a project and use only its own rules file, set `reviewDeploy.useStandardRules` to `false` in the workspace settings.
+
+To change the standard rules for every project, edit `rules/standard-rules.md` in the extension repo and release a new version.
 
 ## Overriding team rules
 
@@ -71,7 +95,7 @@ To decide for yourself how serious an issue is, add a `## Severity rules` sectio
 - The team can add the same section to `rules.md`. When a team severity rule and one of yours cover the same issue, yours wins.
 - A line that isn't in this format is ignored, and you're warned when the review starts.
 
-When rules conflict, this order applies, highest first: the instructions you type for a run, your overrides, the team rules, then built-in best practices.
+When rules conflict, this order applies, highest first: the instructions you type for a run, your overrides, the project rules, the standard rules, then built-in best practices.
 
 The results panel and downloaded reports list which overrides a review used, under **Rules**.
 
@@ -135,7 +159,8 @@ If the extension can't find `claude`, set `reviewDeploy.claudePath` to the full 
 | `claudePath` | `claude` | Path to the Claude Code CLI (found automatically in `~/.local/bin`) |
 | `model` | `claude-opus-5-5` | Claude model |
 | `effort` | `high` | Review depth (`low` … `max`) |
-| `rulesFile` | `.review-deploy/rules.md` | Team rules sent with every review |
+| `rulesFile` | `.review-deploy/rules.md` | Project rules, which override the standard rules |
+| `useStandardRules` | `true` | Apply the standard rules shipped with the extension underneath the project rules |
 | `overrideRulesFile` | `.review-deploy/rules.local.md` | Your personal overrides of the team rules (see [Overriding team rules](#overriding-team-rules)) |
 | `askForInstructions` | `true` | Ask for one-off instructions on each click |
 | `blockingSeverities` | `["critical","high","medium"]` | Finding severities that block deployment (see [Deploy gate](#deploy-gate)) |

@@ -30,6 +30,11 @@
         "category": "Review & Deploy"
       },
       {
+        "command": "reviewDeploy.viewStandardRules",
+        "title": "View Standard Rules",
+        "category": "Review & Deploy"
+      },
+      {
         "command": "reviewDeploy.editOverrides",
         "title": "Edit My Rule Overrides",
         "category": "Review & Deploy"
@@ -138,7 +143,12 @@
         "reviewDeploy.rulesFile": {
           "type": "string",
           "default": ".review-deploy/rules.md",
-          "description": "Workspace-relative path to your team's review rules (applied to every review)."
+          "description": "Workspace-relative path to this project's review rules. They override the standard rules shipped with the extension: a section with the same heading replaces that standard section, and other rules win over conflicting standard rules. Commit it so the whole team shares it."
+        },
+        "reviewDeploy.useStandardRules": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply the standard rules shipped with the extension (run \"Review & Deploy: View Standard Rules\" to see them) underneath the project rules. Turn off to use only this project's rules file."
         },
         "reviewDeploy.overrideRulesFile": {
           "type": "string",
