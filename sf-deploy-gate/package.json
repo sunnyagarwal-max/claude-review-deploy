@@ -1,0 +1,17 @@
+{
+  "name": "review-deploy-gate",
+  "version": "0.1.0",
+  "description": "Blocks sf deployments of components that have unresolved Claude Review & Deploy findings.",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "hooks/prerun.js",
+  "files": [
+    "hooks"
+  ],
+  "oclif": {
+    "hooks": {
+      "prerun": "./hooks/prerun.js"
+    }
+  },
+  "dependencies": {}
+}

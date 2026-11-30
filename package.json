@@ -1,0 +1,202 @@
+{
+  "name": "claude-review-deploy",
+  "displayName": "Claude Review & Deploy",
+  "description": "Reviews a Salesforce component with Claude (plus your own rules/instructions) before deploying it, and lists the required optimizations.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "workspaceContains:sfdx-project.json"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "reviewDeploy.reviewAndDeploy",
+        "title": "Review & Deploy with Claude",
+        "category": "Review & Deploy",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "reviewDeploy.editRules",
+        "title": "Edit Project Review Rules",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.editOverrides",
+        "title": "Edit My Rule Overrides",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.showBlocked",
+        "title": "Show Deployment-Blocking Findings",
+        "category": "Review & Deploy",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "reviewDeploy.installCliGate",
+        "title": "Install sf CLI Deploy Gate",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.markReviewed",
+        "title": "Mark Current Code as Reviewed",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.showBlockedHere",
+        "title": "⛔ Deploy Blocked: Show Why",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.applyFix",
+        "title": "Apply Changes",
+        "category": "Review & Deploy",
+        "icon": "$(check)"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "reviewDeploy.showBlockedHere",
+          "when": "resourcePath in reviewDeploy.blockedPaths",
+          "group": "navigation@-1"
+        },
+        {
+          "command": "reviewDeploy.reviewAndDeploy",
+          "when": "resourcePath =~ /force-app/",
+          "group": "navigation@0"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "reviewDeploy.applyFix",
+          "when": "isInDiffEditor && resourceScheme == review-fix",
+          "group": "navigation@-1"
+        },
+        {
+          "command": "reviewDeploy.reviewAndDeploy",
+          "when": "resourcePath =~ /force-app/",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "reviewDeploy.showBlockedHere",
+          "when": "resourcePath in reviewDeploy.blockedPaths",
+          "group": "navigation@-1"
+        },
+        {
+          "command": "reviewDeploy.reviewAndDeploy",
+          "when": "resourcePath =~ /force-app/",
+          "group": "navigation@0"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "reviewDeploy.showBlockedHere",
+          "when": "false"
+        },
+        {
+          "command": "reviewDeploy.applyFix",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Claude Review & Deploy",
+      "properties": {
+        "reviewDeploy.claudePath": {
+          "type": "string",
+          "default": "claude",
+          "description": "Path to the Claude Code CLI. The review uses your Claude Code login, so no API key is needed."
+        },
+        "reviewDeploy.model": {
+          "type": "string",
+          "default": "claude-opus-5-5",
+          "description": "Claude model used for the review."
+        },
+        "reviewDeploy.effort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": "high",
+          "description": "How deeply Claude reviews. Higher means more thorough but slower and costlier."
+        },
+        "reviewDeploy.rulesFile": {
+          "type": "string",
+          "default": ".review-deploy/rules.md",
+          "description": "Workspace-relative path to your team's review rules (applied to every review)."
+        },
+        "reviewDeploy.overrideRulesFile": {
+          "type": "string",
+          "default": ".review-deploy/rules.local.md",
+          "description": "Your personal rules, which override the team rules in your reviews only. A section with the same heading as a team section replaces it; other rules win over conflicting team rules. Workspace-relative, absolute, or ~/… (use an absolute or ~ path in User settings to apply the same overrides to every project). Keep it out of source control."
+        },
+        "reviewDeploy.askForInstructions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Prompt for extra one-off review instructions each time you click the button."
+        },
+        "reviewDeploy.blockingSeverities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "uniqueItems": true,
+          "default": [
+            "critical",
+            "high",
+            "medium"
+          ],
+          "description": "Finding severities that block deployment of a component, from this extension, SFDX: Deploy, deploy-on-save and the sf CLI, until it is fixed and re-reviewed (or the finding is dismissed)."
+        },
+        "reviewDeploy.requireReview": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apex, LWC, Aura and Visualforce components can only be deployed once Claude has reviewed their current code. A component that was never reviewed, or changed since its review, is reviewed automatically when it's deployed with deploy-on-save or the sf CLI gate, and is held back (via .forceignore) from other deploys until it's reviewed."
+        },
+        "reviewDeploy.maxAutoReviewComponents": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "description": "Most unreviewed components the sf CLI gate reviews automatically for one deploy. A deploy with more is blocked with a list of them."
+        },
+        "reviewDeploy.targetOrg": {
+          "type": "string",
+          "default": "",
+          "description": "Org alias/username for deployment (--target-org). Empty uses the project default org."
+        },
+        "reviewDeploy.pdfBrowserPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Microsoft Edge or Google Chrome, used to create PDF review reports. Empty finds an installed Edge or Chrome automatically."
+        },
+        "reviewDeploy.maxFiles": {
+          "type": "number",
+          "default": 60,
+          "description": "Maximum number of files sent for a single review."
+        }
+      }
+    }
+  },
+  "dependencies": {}
+}
