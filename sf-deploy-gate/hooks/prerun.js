@@ -110,7 +110,7 @@ function describe(entries) {
   const lines = [];
   for (const e of entries) {
     if (e.pending) {
-      lines.push(`  • ${e.name} (${e.paths[0]}): not reviewed since it last changed`);
+      lines.push(`  • ${e.name} (${e.paths[0]}): ${e.neverReviewed ? "never reviewed by Claude" : "not reviewed since it last changed"}`);
       continue;
     }
     const counts = {};

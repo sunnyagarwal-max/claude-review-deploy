@@ -56,6 +56,7 @@ const gateDecorationsChanged = new vscode.EventEmitter();
 const lastSaveWarning = new Map();
 
 function activate(context) {
+  extContext = context;
   gateStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   gateStatusItem.command = "reviewDeploy.showBlocked";
   gateStatusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
@@ -80,7 +81,11 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration("reviewDeploy")) return;
       saveSettingsForCli();
-      if (e.affectsConfiguration("reviewDeploy.requireReview") && !cfg().get("requireReview")) clearPending();
+      refreshPanelModels();
+      if (e.affectsConfiguration("reviewDeploy.requireReview")) {
+        if (cfg().get("requireReview")) syncAllPending(context);
+        else clearPending();
+      }
     }),
     vscode.workspace.registerTextDocumentContentProvider(FIX_SCHEME, {
       provideTextDocumentContent: (uri) => (fixDocs.get(uri.toString()) || {}).text || ""
@@ -97,10 +102,27 @@ function activate(context) {
     // Same action, shown in the right-click menu only on blocked components (next to SFDX: Deploy)
     vscode.commands.registerCommand("reviewDeploy.showBlockedHere", (uri) => showBlocked(context, uri)),
     vscode.commands.registerCommand("reviewDeploy.installCliGate", () => installCliGate(context)),
-    vscode.commands.registerCommand("reviewDeploy.markReviewed", () => markAllReviewed())
+    vscode.commands.registerCommand("reviewDeploy.markReviewed", () => markAllReviewed()),
+    vscode.commands.registerCommand("reviewDeploy.showLastReview", (uri, uris) => showLastReview(context, uri, uris)),
+    vscode.commands.registerCommand("reviewDeploy.changeModel", () => changeModel())
   );
+  refreshReviewedPaths();
   saveSettingsForCli();
   refreshInstalledCliGate(context);
+  // Default-deny: code changed outside VS Code (git pull, another editor, a script) or never reviewed is
+  // held back too, not only code saved in VS Code. Checked now and whenever source files change on disk.
+  const codeWatcher = vscode.workspace.createFileSystemWatcher(
+    "**/*.{cls,trigger,page,component,js,ts,html,css,cmp,app,evt,intf,design,auradoc,svg,tokens,xml,json}"
+  );
+  const onCodeChanged = (uri) => {
+    const root = workspaceRoot();
+    if (root && uri.scheme === "file" && inPackageDir(root, uri.fsPath)) scheduleSyncPending(context);
+  };
+  [codeWatcher.onDidCreate, codeWatcher.onDidChange, codeWatcher.onDidDelete].forEach((ev) =>
+    context.subscriptions.push(ev(onCodeChanged))
+  );
+  context.subscriptions.push(codeWatcher);
+  setTimeout(() => syncAllPending(context, { notify: true }), 1000);
   // Explain terminal deploys that .forceignore silently trimmed (sf only says "NothingToDeploy").
   // Needs VS Code 1.93+ shell integration; on older versions this is skipped.
   if (typeof vscode.window.onDidEndTerminalShellExecution === "function") {
@@ -267,12 +289,82 @@ function resolveDeployPaths(uri, uris) {
 
 // --- Main command ----------------------------------------------------------
 
-async function reviewAndDeploy(context, uri, uris, presetInstructions, dismissed = []) {
+/**
+ * The "extra instructions" prompt before a review. It shows the model the review will use, with a
+ * gear button to change it. Resolves with the text, or undefined if cancelled.
+ */
+function askInstructions() {
+  return new Promise((resolve) => {
+    const box = vscode.window.createInputBox();
+    const gear = { iconPath: new vscode.ThemeIcon("settings-gear"), tooltip: "Change the Claude model for reviews" };
+    const setTitle = () => {
+      const r = reviewModelSettings();
+      box.title = `Claude Review & Deploy · ${r.model} (effort: ${r.effort})`;
+    };
+    setTitle();
+    box.prompt = "Extra review instructions for this run (optional) — press Enter to skip. ⚙ changes the model.";
+    box.placeholder = "e.g. focus on performance for 10k records; check accessibility";
+    box.ignoreFocusOut = true;
+    box.buttons = [gear];
+    let done = false;
+    let changing = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      box.dispose();
+      resolve(value);
+    };
+    box.onDidAccept(() => finish(box.value));
+    box.onDidHide(() => { if (!changing) finish(undefined); });
+    box.onDidTriggerButton(async () => {
+      changing = true;
+      const draft = box.value;
+      box.hide();
+      await changeModel("review");
+      changing = false;
+      setTitle();
+      box.value = draft;
+      box.show();
+    });
+    box.show();
+  });
+}
+
+/**
+ * opts.fresh: always run a new review (Re-review buttons). Otherwise, when this component already
+ * has a saved review, offer to show it instead of spending tokens on a new one.
+ */
+async function reviewAndDeploy(context, uri, uris, presetInstructions, dismissed = [], opts = {}) {
   const root = workspaceRoot();
   if (!root) return vscode.window.showErrorMessage("Open your Salesforce DX project folder first.");
 
   const deployPaths = resolveDeployPaths(uri, uris);
   if (!deployPaths.length) return vscode.window.showErrorMessage("Select a component file or folder to review.");
+
+  if (!opts.fresh) {
+    const saved = savedReviewFor(root, deployPaths, true);
+    if (saved) {
+      const changed = changedSinceReview(root, saved.snapshot).length > 0;
+      const pick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "$(history) Show last review",
+            description: "no tokens used",
+            detail: `${describeSavedReview(saved)}${changed ? " · ⚠ the code has changed since this review" : ""}`,
+            show: true
+          },
+          {
+            label: "$(sync) Review again",
+            description: "runs a new Claude review",
+            detail: changed ? "Recommended: the code has changed since the last review." : "Reviews the current code from scratch."
+          }
+        ],
+        { title: `${componentLabel(deployPaths)} was already reviewed`, placeHolder: "Show the last review, or review again?" }
+      );
+      if (!pick) return;
+      if (pick.show) return showResultsPanel(context, saved);
+    }
+  }
 
   const { files, skipped } = collectFiles(deployPaths, cfg().get("maxFiles"));
   if (!files.length) return vscode.window.showErrorMessage("No reviewable source files found in the selection.");
@@ -287,12 +379,7 @@ async function reviewAndDeploy(context, uri, uris, presetInstructions, dismissed
 
   let instructions = presetInstructions;
   if (instructions === undefined && cfg().get("askForInstructions")) {
-    instructions = await vscode.window.showInputBox({
-      title: "Claude Review & Deploy",
-      prompt: "Extra review instructions for this run (optional) — press Enter to skip",
-      placeHolder: "e.g. focus on performance for 10k records; check accessibility",
-      ignoreFocusOut: true
-    });
+    instructions = await askInstructions();
     if (instructions === undefined) return; // Esc = cancel
   }
 
@@ -320,9 +407,12 @@ async function reviewAndDeploy(context, uri, uris, presetInstructions, dismissed
     return handleError(err);
   }
 
+  const reviewedBy = core.currentUser(root);
   const state = {
     root, deployPaths, files, instructions, review, uri, uris, dismissed, snapshot,
     rulesUsed: describeRules(rules),
+    reviewedBy,
+    overrides: core.overridesSnapshot(rules, reviewSettings(), reviewedBy),
     reviewedAt: new Date(),
     model: cfg().get("model"),
     effort: cfg().get("effort")
@@ -355,9 +445,12 @@ async function reviewForDeploy(root, comps, title) {
     return undefined;
   }
   const uri = vscode.Uri.file(comps[0].paths[0]);
+  const reviewedBy = core.currentUser(root);
   const state = {
     root, deployPaths, files, instructions: "", review, uri, uris: undefined, dismissed, snapshot,
     rulesUsed: describeRules(rules),
+    reviewedBy,
+    overrides: core.overridesSnapshot(rules, reviewSettings(), reviewedBy),
     reviewedAt: new Date(),
     model: cfg().get("model"),
     effort: cfg().get("effort")
@@ -391,8 +484,12 @@ function changedSinceReview(root, snapshot) {
     .map((s) => s.comp);
 }
 
-/** Deploy from the results panel. Returns "changed" if the code changed since the review (re-review first). */
-async function deploy(root, deployPaths, snapshot) {
+/**
+ * Deploy from the results panel. Returns true when it succeeded, "changed" if the code changed since
+ * the review (re-review first), and false otherwise.
+ * hooks: { onFailure(outcome), askClaude() } so the panel can show the errors and offer the chat.
+ */
+async function deploy(root, deployPaths, snapshot, hooks = {}) {
   if (changedSinceReview(root, snapshot).length) return "changed";
   // The gate file is the single source of truth, shared with .forceignore and the sf CLI hook.
   const blocked = blockedEntriesFor(root, deployPaths).filter((e) => !e.pending);
@@ -411,17 +508,307 @@ async function deploy(root, deployPaths, snapshot) {
     );
     return false;
   }
-  const quote = (s) => `"${s.replace(/"/g, '\\"')}"`;
-  const sourceDirs = deployPaths.map((p) => `--source-dir ${quote(p)}`).join(" ");
   const org = cfg().get("targetOrg");
-  const cmd = `sf project deploy start ${sourceDirs}${org ? ` --target-org ${quote(org)}` : ""}`;
+  const args = [
+    "project", "deploy", "start",
+    ...deployPaths.flatMap((p) => ["--source-dir", p]),
+    ...(org ? ["--target-org", org] : []),
+    "--json"
+  ];
+  const names = componentLabel(deployPaths);
+  const out = deployOutput();
+  out.appendLine(`\n[${new Date().toLocaleString()}] sf ${args.map(shellQuote).join(" ")}`);
 
-  const terminal =
-    vscode.window.terminals.find((t) => t.name === "Claude Review & Deploy") ||
-    vscode.window.createTerminal("Claude Review & Deploy");
-  terminal.show();
-  terminal.sendText(cmd);
-  return true;
+  const run = await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: `Deploying ${names}${org ? ` to ${org}` : ""}…`,
+      cancellable: true
+    },
+    (_progress, token) => runSf(root, args, token)
+  );
+  if (run.cancelled) {
+    out.appendLine("Cancelled by the user.");
+    vscode.window.showWarningMessage(
+      "Deployment cancelled. If the org had already accepted it, it may still complete there: check Deployment Status in Setup."
+    );
+    return false;
+  }
+
+  const outcome = interpretDeploy(root, run, deployPaths);
+  logDeployOutcome(out, outcome, run);
+  if (outcome.ok) {
+    vscode.window
+      .showInformationMessage(
+        `✓ Deployed ${names}${outcome.org ? ` to ${outcome.org}` : ""}` +
+          `${outcome.count ? ` (${outcome.count} component${outcome.count === 1 ? "" : "s"})` : ""}.`,
+        "Show Details"
+      )
+      .then((pick) => pick && out.show(true));
+    return true;
+  }
+  showDeployFailure(root, names, outcome, hooks);
+  return false;
+}
+
+// --- Deploy result -----------------------------------------------------------
+//
+// The deploy runs `sf project deploy start --json` in the background and reads its JSON result,
+// so a failure is reported as a clear message (component errors with file and line, failing tests,
+// or what to do about a missing org, expired login, ...) instead of only scrolling past in a terminal.
+
+let deployChannel;
+function deployOutput() {
+  if (!deployChannel) deployChannel = vscode.window.createOutputChannel("Claude Review & Deploy");
+  return deployChannel;
+}
+
+const shellQuote = (a) => (/^[\w@%+=:,./\\-]+$/.test(a) ? a : `"${String(a).replace(/"/g, '\\"')}"`);
+
+/** Run the sf CLI. Resolves { code, stdout, stderr, notFound?, cancelled? }. */
+function runSf(root, args, token) {
+  return new Promise((resolve) => {
+    const win = process.platform === "win32";
+    // sf is a .cmd script on Windows, which needs a shell; quote the arguments ourselves there.
+    const child = win
+      ? spawn(`sf ${args.map(shellQuote).join(" ")}`, { cwd: root, shell: true, windowsHide: true, env: sfEnv() })
+      : spawn("sf", args, { cwd: root, windowsHide: true, env: sfEnv() });
+    let stdout = "";
+    let stderr = "";
+    let cancelled = false;
+    if (token) {
+      token.onCancellationRequested(() => {
+        cancelled = true;
+        child.kill();
+      });
+    }
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (err) => resolve({ code: -1, stdout, stderr: String(err.message), notFound: err.code === "ENOENT" }));
+    child.on("close", (code) => {
+      const notFound = (win && code === 9009) || code === 127 || /is not recognized as an internal or external command|sf: (command )?not found/i.test(stderr);
+      resolve({ code, stdout, stderr, notFound, cancelled });
+    });
+  });
+}
+
+function sfEnv() {
+  return { ...process.env, SF_JSON_TO_STDOUT: "true", FORCE_COLOR: "0", NO_COLOR: "1", SF_AUTOUPDATE_DISABLE: "true", SF_DISABLE_AUTOUPDATE: "true" };
+}
+
+/** The JSON object in sf's output (warnings can come before it). */
+function parseSfJson(text) {
+  const s = String(text || "");
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return JSON.parse(s.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+}
+
+const asArray = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+
+/** Where a failure's file is in the workspace, if it can be found. */
+function failureFile(root, deployPaths, file) {
+  if (!file) return undefined;
+  const candidates = [file, path.join(root, file)];
+  for (const c of candidates) if (path.isAbsolute(c) && fs.existsSync(c)) return relPath(root, c);
+  // mdapi-style names ("classes/Foo.cls"): look for the file inside what was deployed.
+  const base = path.basename(file);
+  for (const f of collectFiles(deployPaths.filter((p) => fs.existsSync(p)), Infinity).files) {
+    if (path.basename(f) === base) return relPath(root, f);
+  }
+  return undefined;
+}
+
+/** Turn sf's result into { ok, title, hint?, failures[], tests[], org?, count?, action? }. */
+function interpretDeploy(root, run, deployPaths) {
+  const raw = `${run.stderr}\n${run.stdout}`;
+  if (run.notFound) {
+    return {
+      ok: false, failures: [], tests: [], action: "installSf",
+      title: "the Salesforce CLI (sf) wasn't found",
+      hint: "Install the Salesforce CLI (https://developer.salesforce.com/tools/salesforcecli) and restart VS Code, so that `sf` is on the PATH."
+    };
+  }
+  const json = parseSfJson(run.stdout) || parseSfJson(run.stderr);
+  if (!json) {
+    const ok = run.code === 0;
+    return ok
+      ? { ok, failures: [], tests: [] }
+      : { ok, failures: [], tests: [], title: `sf exited with code ${run.code}`, hint: raw.trim().split(/\r?\n/).slice(-15).join("\n") };
+  }
+
+  const r = json.result || (json.data && typeof json.data === "object" ? json.data : {}) || {};
+  const details = r.details || {};
+  const failures = [];
+  const seen = new Set();
+  const add = (f) => {
+    const k = `${f.type}|${f.name}|${f.line}|${f.problem}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    failures.push(f);
+  };
+  for (const f of asArray(details.componentFailures)) {
+    add({
+      type: f.componentType || "", name: f.fullName || "", problem: f.problem || "Failed",
+      file: failureFile(root, deployPaths, f.fileName), line: Number(f.lineNumber) || 0, column: Number(f.columnNumber) || 0
+    });
+  }
+  if (!failures.length) {
+    for (const f of asArray(r.files).filter((x) => x.state === "Failed")) {
+      add({
+        type: f.type || "", name: f.fullName || "", problem: f.error || "Failed",
+        file: failureFile(root, deployPaths, f.filePath), line: Number(f.lineNumber) || 0, column: Number(f.columnNumber) || 0
+      });
+    }
+  }
+  const testResult = details.runTestResult || {};
+  const tests = asArray(testResult.failures).map((t) => ({
+    name: `${t.name || ""}${t.methodName ? `.${t.methodName}` : ""}`,
+    problem: t.message || "Failed",
+    stack: t.stackTrace || ""
+  }));
+  const coverage = asArray(testResult.codeCoverageWarnings).map((w) => w.message).filter(Boolean);
+
+  const ok = json.status === 0 && r.success !== false && r.status !== "Failed" && r.status !== "Canceled" && !failures.length && !tests.length;
+  const org = r.username || r.targetOrg || (json.context && json.context.targetOrg) || "";
+  if (ok) {
+    const count = Number(r.numberComponentsDeployed) || asArray(r.files).filter((f) => f.state !== "Failed").length;
+    return { ok, failures, tests, org, count };
+  }
+
+  const name = String(json.name || json.code || "");
+  const message = String(json.message || r.errorMessage || "");
+  const suggestions = asArray(json.actions).filter((a) => typeof a === "string");
+  const out = { ok: false, failures, tests, org, title: "", hint: "" };
+  const unknownOrg = /No authorization information found for (\S+?)\.?(\s|$)/i.exec(message);
+  if (failures.length || tests.length) {
+    const parts = [];
+    if (failures.length) parts.push(`${failures.length} component error${failures.length === 1 ? "" : "s"}`);
+    if (tests.length) parts.push(`${tests.length} failing test${tests.length === 1 ? "" : "s"}`);
+    out.title = parts.join(" and ");
+    if (coverage.length) out.hint = coverage.join("\n");
+  } else if (r.status === "Canceled") {
+    out.title = "the deployment was canceled in the org";
+  } else if (unknownOrg || /NamedOrgNotFound/i.test(name)) {
+    out.org = unknownOrg ? unknownOrg[1] : org;
+    out.title = `the org "${out.org}" isn't logged in to the Salesforce CLI`;
+    out.hint = `Log in to it (sf org login web --alias ${out.org}), or set reviewDeploy.targetOrg / the project's default org to an org you're logged in to.`;
+    out.action = "login";
+  } else if (/NoDefaultEnvError|NoOrgFound|No default (environment|org|username)|target-org/i.test(`${name} ${message}`)) {
+    out.title = "no org to deploy to";
+    out.hint = "Authorize an org (\"SFDX: Authorize an Org\", or `sf org login web --set-default`), " +
+      "or set reviewDeploy.targetOrg to an org alias.";
+    out.action = "setOrg";
+  } else if (/expired|INVALID_SESSION_ID|invalid_grant|refresh token|AuthInfo|NamedOrgNotFound|No authorization information/i.test(`${name} ${message}`)) {
+    out.title = "the login to the org has expired or isn't valid";
+    out.hint = `Log in again: sf org login web${org ? ` --alias ${org}` : ""}`;
+    out.action = "login";
+  } else if (/NothingToDeploy|No local changes|ComponentSet to be non-empty|nothing to deploy/i.test(`${name} ${message}`)) {
+    out.title = "nothing was deployed";
+    out.hint = "sf found no files to deploy. The component may be held back by the deploy gate in .forceignore " +
+      "(changed since its last review, or with unresolved findings). Re-review it, then deploy again.";
+  } else if (/ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|network/i.test(`${message} ${raw}`)) {
+    out.title = "the org couldn't be reached";
+    out.hint = "Check your network connection (and proxy settings), then try again.";
+  } else if (/prerun|deploy gate|claude/i.test(`${name} ${message}`) && /block/i.test(message)) {
+    out.title = "the sf CLI deploy gate blocked it";
+    out.hint = message;
+  } else {
+    out.title = message ? message.split(/\r?\n/)[0].slice(0, 300) : `sf exited with code ${run.code}`;
+    out.hint = message.split(/\r?\n/).slice(1).join("\n").trim();
+  }
+  // sf's own suggestions, e.g. "Did you mean "MyOrg"?"
+  if (suggestions.length) out.hint = [out.hint, ...suggestions].filter(Boolean).join("\n");
+  return out;
+}
+
+function describeFailure(f) {
+  const where = f.file ? `${f.file}${f.line > 0 ? `:${f.line}` : ""}` : [f.type, f.name].filter(Boolean).join(" ");
+  return `${where ? `${where}: ` : ""}${f.problem}`;
+}
+
+function logDeployOutcome(out, outcome, run) {
+  if (outcome.ok) {
+    out.appendLine(`Succeeded${outcome.org ? ` (${outcome.org})` : ""}${outcome.count ? `: ${outcome.count} component(s)` : ""}.`);
+    return;
+  }
+  out.appendLine(`FAILED: ${outcome.title}`);
+  if (outcome.hint) out.appendLine(outcome.hint);
+  outcome.failures.forEach((f) => out.appendLine(`  • ${describeFailure(f)}`));
+  outcome.tests.forEach((t) => out.appendLine(`  • Test ${t.name}: ${t.problem}${t.stack ? `\n      ${t.stack.replace(/\n/g, "\n      ")}` : ""}`));
+  out.appendLine("--- sf output ---");
+  out.appendLine(`${run.stdout}${run.stderr ? `\n${run.stderr}` : ""}`.trim().slice(0, 20000));
+}
+
+/** The error notification for a failed deploy, with what to do next. */
+function showDeployFailure(root, names, outcome, hooks = {}) {
+  const first = outcome.failures[0] || (outcome.tests[0] && { problem: `Test ${outcome.tests[0].name}: ${outcome.tests[0].problem}` });
+  const buttons = ["Show Details"];
+  if (outcome.failures.some((f) => f.file)) buttons.push("Open Error");
+  if (hooks.askClaude && (outcome.failures.length || outcome.tests.length)) buttons.push("Ask Claude to Fix");
+  if (outcome.action === "setOrg") buttons.push("Set Target Org");
+  if (outcome.action === "login") buttons.push("Log In");
+  if (outcome.action === "installSf") buttons.push("Get the CLI");
+  const msg =
+    `Deployment of ${names} failed: ${outcome.title}.` +
+    (first ? ` ${describeFailure(first)}` : outcome.hint ? ` ${outcome.hint.split("\n")[0]}` : "");
+  if (hooks.onFailure) hooks.onFailure(outcome);
+  vscode.window.showErrorMessage(msg.slice(0, 600), ...buttons).then(async (pick) => {
+    if (pick === "Show Details") deployOutput().show(true);
+    else if (pick === "Open Error") {
+      const f = outcome.failures.find((x) => x.file);
+      const doc = await vscode.workspace.openTextDocument(path.join(root, f.file));
+      const line = Math.max(0, f.line - 1);
+      vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, selection: new vscode.Range(line, 0, line, 0) });
+    } else if (pick === "Ask Claude to Fix") hooks.askClaude();
+    else if (pick === "Set Target Org") vscode.commands.executeCommand("workbench.action.openSettings", "reviewDeploy.targetOrg");
+    else if (pick === "Log In") {
+      const t = vscode.window.terminals.find((x) => x.name === "Claude Review & Deploy") || vscode.window.createTerminal("Claude Review & Deploy");
+      t.show();
+      t.sendText(`sf org login web${outcome.org ? ` --alias ${shellQuote(outcome.org)}` : ""}`);
+    } else if (pick === "Get the CLI") vscode.env.openExternal(vscode.Uri.parse("https://developer.salesforce.com/tools/salesforcecli"));
+  });
+}
+
+/** The failed deploy shown at the top of the results panel. */
+function renderDeployFailureHtml(outcome) {
+  if (!outcome) return "";
+  const items = [
+    ...outcome.failures.map((f) => {
+      const where = f.file
+        ? `<a href="#" class="loc" data-file="${esc(f.file)}" data-line="${f.line}">${esc(f.file)}${f.line > 0 ? `:${f.line}` : ""}</a>`
+        : `<code>${esc([f.type, f.name].filter(Boolean).join(" "))}</code>`;
+      return `<li>${where} ${esc(f.problem)}</li>`;
+    }),
+    ...outcome.tests.map((t) => `<li>Test <code>${esc(t.name)}</code>: ${esc(t.problem)}</li>`)
+  ];
+  const canAsk = outcome.failures.length || outcome.tests.length;
+  return `<div class="deploy-failed">
+    <div class="df-title">✖ Deployment failed: ${esc(outcome.title)}</div>
+    ${outcome.hint ? `<div class="df-hint">${esc(outcome.hint)}</div>` : ""}
+    ${items.length ? `<ul>${items.slice(0, 30).join("")}</ul>${items.length > 30 ? `<div class="df-hint">…and ${items.length - 30} more (Show Details).</div>` : ""}` : ""}
+    <div class="df-actions">
+      ${canAsk ? `<button class="primary" id="dfAsk">💬 Ask Claude to fix</button>` : ""}
+      <button id="dfDetails">Show details</button>
+      <button id="dfClose">Hide</button>
+    </div>
+  </div>`;
+}
+
+/** The chat message sent when the developer asks Claude to fix a failed deploy. */
+function deployFixPrompt(outcome) {
+  const lines = [
+    `The deployment to Salesforce failed: ${outcome.title}.`,
+    ...outcome.failures.map((f) => `- ${describeFailure(f)}`),
+    ...outcome.tests.map((t) => `- Test ${t.name}: ${t.problem}${t.stack ? ` (${t.stack.split("\n")[0]})` : ""}`),
+    "Explain the cause briefly and propose the changes that fix it."
+  ];
+  return lines.join("\n");
 }
 
 // --- Deploy gate -----------------------------------------------------------
@@ -461,6 +848,7 @@ function updateGate(state) {
   } catch (err) {
     vscode.window.showErrorMessage(`Could not update the deploy gate: ${err && err.message ? err.message : err}`);
   }
+  persistReview(state); // so it can be shown again later without another review
   refreshGateUi();
 }
 
@@ -479,7 +867,7 @@ function gateEntries(root) {
 
 /** One line on why an entry is held back. */
 function entryReason(e) {
-  if (e.pending) return "not reviewed since it last changed";
+  if (e.pending) return e.neverReviewed ? "never reviewed by Claude" : "not reviewed since it last changed";
   return `${describeCounts(e.findings)} finding(s) to fix${e.changed ? " (changed since that review)" : ""}`;
 }
 
@@ -610,6 +998,50 @@ async function reviewPendingNow(context, root, entry) {
   if (state) showResultsPanel(context, state);
 }
 
+let syncTimer;
+function scheduleSyncPending(context) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => syncAllPending(context), 1500);
+}
+
+/**
+ * With requireReview, hold back every code component that has no up-to-date Claude review (see
+ * core.syncPending), so SFDX: Deploy, deploy-on-save and sf can't deploy unreviewed code.
+ * notify: tell the developer once per VS Code session if unreviewed components were found.
+ */
+function syncAllPending(context, { notify = false } = {}) {
+  const root = workspaceRoot();
+  if (!root || !cfg().get("requireReview")) return;
+  let held = [];
+  try {
+    const gate = readGate(root);
+    const { changed, newlyHeld } = core.syncPending(root, gate);
+    if (changed) {
+      core.writeGate(root, gate);
+      refreshGateUi();
+    }
+    held = newlyHeld;
+  } catch {
+    return; /* never get in the way of the editor; the next file change retries */
+  }
+  if (!notify || !held.length || context.workspaceState.get("hidePendingNotice")) return;
+  const gate = readGate(root);
+  const never = held.filter((k) => gate.pending[k] && gate.pending[k].neverReviewed).length;
+  vscode.window
+    .showWarningMessage(
+      `${held.length} Apex/LWC/Aura/Visualforce component(s) have no up-to-date Claude review` +
+        `${never ? ` (${never} never reviewed)` : ""} and are now held back from every deploy until they're reviewed.`,
+      "Show List",
+      "Mark Current Code as Reviewed",
+      "Don't Show Again"
+    )
+    .then((pick) => {
+      if (pick === "Show List") showBlocked(context);
+      else if (pick === "Mark Current Code as Reviewed") markAllReviewed();
+      else if (pick === "Don't Show Again") context.workspaceState.update("hidePendingNotice", true);
+    });
+}
+
 function clearPending() {
   const root = workspaceRoot();
   if (!root) return;
@@ -727,7 +1159,7 @@ function warnIfDeployOnSaveBlocked(context, doc) {
     )
     .then((pick) => {
       if (pick === "Show Findings") showBlocked(context, doc.uri);
-      else if (pick === "Re-review") reviewAndDeploy(context, doc.uri);
+      else if (pick === "Re-review") reviewAndDeploy(context, doc.uri, undefined, undefined, [], { fresh: true });
     });
 }
 
@@ -836,7 +1268,7 @@ function explainTerminalDeploy(context, execution) {
       const target = vscode.Uri.file(path.join(root, entries[0].paths[0]));
       if (pick === "Show Why") showBlocked(context, target);
       else if (pick === "Review Now") reviewPendingNow(context, root, entries[0]);
-      else if (pick === "Re-review") reviewAndDeploy(context, target);
+      else if (pick === "Re-review") reviewAndDeploy(context, target, undefined, undefined, [], { fresh: true });
     });
 }
 
@@ -863,7 +1295,7 @@ function refreshGateUi() {
   } else {
     gateStatusItem.text = "$(eye) Review required before deploy";
     gateStatusItem.tooltip =
-      `${names} changed since its last Claude review, so deploys of it are held back until it's reviewed ` +
+      `${names} ${entries.every((e) => e.neverReviewed) ? "has never been reviewed by Claude" : "changed since its last Claude review"}, so deploys of it are held back until it's reviewed ` +
       `(deploy-on-save and the sf CLI gate review it automatically). Click to review it now.`;
     gateStatusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
   }
@@ -884,10 +1316,18 @@ async function showBlocked(context, uri) {
     if (e.pending) {
       items.push({
         label: `$(eye) Review ${e.name} now`,
-        description: "changed since its last review (or never reviewed); deploys are held back until it's reviewed",
+        description: `${e.neverReviewed ? "never reviewed by Claude" : "changed since its last review"}; deploys are held back until it's reviewed`,
         pendingEntry: e
       });
       continue;
+    }
+    const saved = savedReviewFor(root, e.paths.map((p) => path.join(root, p)), false);
+    if (saved) {
+      items.push({
+        label: `$(history) Open last review of ${e.name}`,
+        description: "findings, fixes and chat — no tokens used",
+        saved
+      });
     }
     items.push({
       label: `$(sync) Re-review ${e.name}`,
@@ -909,7 +1349,8 @@ async function showBlocked(context, uri) {
   });
   if (!pick) return;
   if (pick.pendingEntry) return reviewPendingNow(context, root, pick.pendingEntry);
-  if (pick.entry) return reviewAndDeploy(context, vscode.Uri.file(path.join(root, pick.entry.paths[0])));
+  if (pick.saved) return showResultsPanel(context, pick.saved);
+  if (pick.entry) return reviewAndDeploy(context, vscode.Uri.file(path.join(root, pick.entry.paths[0])), undefined, undefined, [], { fresh: true });
   if (pick.finding) {
     const doc = await vscode.workspace.openTextDocument(path.join(root, pick.finding.file));
     const line = Math.max(0, (pick.finding.line || 1) - 1);
@@ -997,18 +1438,211 @@ async function offerCliGateOnce(context) {
   if (pick === "Install CLI Gate") installCliGate(context);
 }
 
+// --- Saved reviews ---------------------------------------------------------
+//
+// Every review (with its dismissed findings, applied fixes and chats) is saved in this workspace's
+// extension storage, so it can be shown again later, even after VS Code restarts, without running
+// Claude again. Only the latest review of each component is kept.
+
+const SAVED_REVIEWS_KEY = "savedReviews";
+const MAX_SAVED_REVIEWS = 50;
+const openPanels = new Map(); // review key -> { panel, state }
+let extContext;
+
+const reviewKey = (root, deployPaths) => deployPaths.map((p) => relPath(root, p)).sort().join("|");
+
+function savedReviews() {
+  return (extContext && extContext.workspaceState.get(SAVED_REVIEWS_KEY)) || {};
+}
+
+/** The parts of a review state that are worth keeping (no panel/job bookkeeping). */
+function serializeReview(state) {
+  return {
+    root: state.root,
+    deployPaths: state.deployPaths,
+    files: state.files,
+    instructions: state.instructions || "",
+    review: state.review,
+    dismissed: state.dismissed || [],
+    snapshot: state.snapshot || {},
+    rulesUsed: state.rulesUsed,
+    reviewedBy: state.reviewedBy,
+    overrides: state.overrides,
+    reviewedAt: new Date(state.reviewedAt).toISOString(),
+    model: state.model,
+    effort: state.effort,
+    uri: state.uri && state.uri.fsPath,
+    uris: Array.isArray(state.uris) ? state.uris.map((u) => u.fsPath) : undefined,
+    chats: state.chats || {}
+  };
+}
+
+function deserializeReview(data) {
+  const state = {
+    ...data,
+    reviewedAt: new Date(data.reviewedAt),
+    uri: data.uri ? vscode.Uri.file(data.uri) : vscode.Uri.file(data.deployPaths[0]),
+    uris: data.uris ? data.uris.map((p) => vscode.Uri.file(p)) : undefined,
+    chats: data.chats || {},
+    restored: true
+  };
+  // New chat messages and edits must not reuse ids from the saved chats.
+  for (const thread of Object.values(state.chats)) {
+    for (const m of thread) {
+      nextChatMsgId = Math.max(nextChatMsgId, (m.id || 0) + 1);
+      for (const e of m.edits || []) nextEditId = Math.max(nextEditId, (e.id || 0) + 1);
+    }
+  }
+  return state;
+}
+
+const pendingSaves = new Map();
+
+/** Save a review (debounced; chats and dismissals save it often). */
+function persistReview(state) {
+  if (!extContext || !state || !state.root || !state.review) return;
+  const key = reviewKey(state.root, state.deployPaths);
+  // Debounced per review (not per component), so saving an older review never cancels a newer one's save.
+  clearTimeout(pendingSaves.get(state));
+  pendingSaves.set(
+    state,
+    setTimeout(() => {
+      pendingSaves.delete(state);
+      const current = savedReviews()[key];
+      // An older panel still open (e.g. after deploy-on-save reviewed the code again) must not overwrite a newer review.
+      if (current && new Date(current.reviewedAt) > new Date(state.reviewedAt)) return;
+      const all = { ...savedReviews(), [key]: serializeReview(state) };
+      // Keep the most recent reviews only.
+      const keys = Object.keys(all).sort((a, b) => String(all[b].reviewedAt).localeCompare(String(all[a].reviewedAt)));
+      for (const k of keys.slice(MAX_SAVED_REVIEWS)) delete all[k];
+      extContext.workspaceState.update(SAVED_REVIEWS_KEY, all).then(() => refreshReviewedPaths(), () => {});
+    }, 300)
+  );
+}
+
+/**
+ * The latest review covering these paths: an open panel's live review first, then a saved one.
+ * With exact, only a review of exactly these paths; otherwise also one whose component contains them.
+ */
+function savedReviewFor(root, deployPaths, exact) {
+  const key = reviewKey(root, deployPaths);
+  const all = savedReviews();
+  const live = openPanels.get(key);
+  if (live && !(all[key] && new Date(all[key].reviewedAt) > new Date(live.state.reviewedAt))) return live.state;
+  let data = all[key];
+  if (!data && !exact) {
+    data = Object.values(all)
+      .filter((r) => r.root === root && deployPaths.some((p) => r.deployPaths.some((d) => isInside(p, d) || isInside(d, p))))
+      .sort((a, b) => String(b.reviewedAt).localeCompare(String(a.reviewedAt)))[0];
+    const liveMatch = data && openPanels.get(reviewKey(root, data.deployPaths));
+    if (liveMatch && !(new Date(data.reviewedAt) > new Date(liveMatch.state.reviewedAt))) return liveMatch.state;
+  }
+  return data ? deserializeReview(data) : undefined;
+}
+
+function describeSavedReview(state) {
+  const findings = state.review.findings;
+  const when = new Date(state.reviewedAt).toLocaleString();
+  const bypasses = bypassCount(state);
+  return `Reviewed ${when} · ${findings.length ? `${describeCounts(findings)} finding(s)` : "no open findings"}` +
+    `${(state.dismissed || []).length ? ` · ${state.dismissed.length} dismissed` : ""}` +
+    `${bypasses ? ` · ⚠ ${bypasses} override(s)/bypass(es)` : ""}`;
+}
+
+/** Files and folders that have a saved review, for the "Show Last Claude Review" menu condition. */
+function refreshReviewedPaths() {
+  const root = workspaceRoot();
+  if (!root) return;
+  const out = new Set();
+  const add = (p) => {
+    out.add(p);
+    if (process.platform === "win32" && /^[a-z]:/i.test(p)) {
+      out.add(p[0].toLowerCase() + p.slice(1));
+      out.add(p[0].toUpperCase() + p.slice(1));
+    }
+  };
+  const walk = (p) => {
+    add(p);
+    try {
+      if (fs.statSync(p).isDirectory()) fs.readdirSync(p).forEach((n) => walk(path.join(p, n)));
+    } catch {
+      /* removed since */
+    }
+  };
+  const reviews = [...Object.values(savedReviews()), ...[...openPanels.values()].map((o) => o.state)];
+  for (const r of reviews) if (r.root === root) r.deployPaths.forEach(walk);
+  vscode.commands.executeCommand("setContext", "reviewDeploy.reviewedPaths", [...out]);
+}
+
+/** "Show Last Claude Review": reopen a component's last review without running Claude. */
+async function showLastReview(context, uri, uris) {
+  const root = workspaceRoot();
+  if (!root) return;
+  const hasTarget = (uri && uri.fsPath) || (Array.isArray(uris) && uris.length);
+  if (hasTarget) {
+    const saved = savedReviewFor(root, resolveDeployPaths(uri, uris), false);
+    if (saved) return showResultsPanel(context, saved);
+    const pick = await vscode.window.showInformationMessage(
+      "This component hasn't been reviewed yet (or its review is no longer saved).",
+      "Review Now"
+    );
+    if (pick) reviewAndDeploy(context, uri, uris, undefined, [], { fresh: true });
+    return;
+  }
+  // From the command palette: choose from every saved review.
+  const all = Object.values(savedReviews())
+    .filter((r) => r.root === root)
+    .sort((a, b) => String(b.reviewedAt).localeCompare(String(a.reviewedAt)));
+  if (!all.length) return vscode.window.showInformationMessage("No saved reviews yet. Run Review & Deploy with Claude on a component first.");
+  const pick = await vscode.window.showQuickPick(
+    all.map((r) => ({
+      label: componentLabel(r.deployPaths),
+      description: r.deployPaths.map((p) => relPath(root, path.dirname(p))).filter((v, i, a) => a.indexOf(v) === i).join(", "),
+      detail: describeSavedReview(r),
+      data: r
+    })),
+    { title: "Show a saved Claude review (no tokens used)", matchOnDescription: true }
+  );
+  if (pick) showResultsPanel(context, savedReviewFor(root, pick.data.deployPaths, true));
+}
+
 // --- Results webview -------------------------------------------------------
 
 function showResultsPanel(context, state) {
+  const key = reviewKey(state.root, state.deployPaths);
+  const open = openPanels.get(key);
+  if (open && open.state === state) {
+    open.panel.reveal(undefined, false);
+    return;
+  }
+  // A newer review (or another copy of it) replaces the panel already showing this component.
+  if (open) open.panel.dispose();
+
   const panel = vscode.window.createWebviewPanel(
     "reviewDeployResults",
     `Review: ${state.deployPaths.map((p) => path.basename(p)).join(", ")}`,
     vscode.ViewColumn.Beside,
-    { enableScripts: true }
+    // Keep the chat (and fixes marked applied) when the panel goes to a background tab.
+    { enableScripts: true, retainContextWhenHidden: true }
   );
+  state.chats = state.chats || {};
+  state.chatAutoApply = Boolean(context.globalState.get("chatAutoApply"));
+  state.chatHeight = Number(context.globalState.get("chatHeight")) || CHAT_DEFAULT_HEIGHT;
+  state.panelDisposed = false;
   panel.webview.html = renderHtml(panel.webview, state);
+  openPanels.set(key, { panel, state });
+  persistReview(state);
+  panel.onDidDispose(() => {
+    state.panelDisposed = true;
+    if (state.chatJob && state.chatJob.cancel) state.chatJob.cancel();
+    if (openPanels.get(key) && openPanels.get(key).panel === panel) openPanels.delete(key);
+    persistReview(state);
+  });
 
   panel.webview.onDidReceiveMessage(async (msg) => {
+    if (/^(chat|chatStop|chatAutoApply|chatResize|applyEdit|applyAll|showEdit)$/.test(msg.type)) {
+      return handleChatMessage(context, panel, state, msg);
+    }
     if (msg.type === "open") {
       const target = vscode.Uri.file(path.join(state.root, msg.file));
       try {
@@ -1026,35 +1660,661 @@ function showResultsPanel(context, state) {
         ? [state.review.findings, state.dismissed]
         : [state.dismissed, state.review.findings];
       const idx = from.findIndex((f) => f.id === msg.id);
-      if (idx !== -1) to.push(...from.splice(idx, 1));
+      if (idx !== -1) {
+        const [f] = from.splice(idx, 1);
+        if (msg.type === "dismiss") {
+          // A dismissal bypasses the review: record who did it, when, and whether it was blocking deployment.
+          f.dismissedBy = core.currentUser(state.root);
+          f.dismissedAt = new Date().toISOString();
+          f.wasBlocking = blockingFindings({ findings: [f] }).length > 0;
+        } else {
+          delete f.dismissedBy;
+          delete f.dismissedAt;
+          delete f.wasBlocking;
+        }
+        to.push(f);
+      }
       updateGate(state); // dismissed findings no longer block deployment
-      // Re-render, keeping the scroll position and which findings were expanded.
-      panel.webview.html = renderHtml(panel.webview, state, { view: { scrollY: msg.scrollY, openIds: msg.openIds } });
+      // Re-render, keeping the scroll position, which findings were expanded, and the chat.
+      panel.webview.html = renderHtml(panel.webview, state, {
+        view: { scrollY: msg.scrollY, openIds: msg.openIds, chat: msg.chat }
+      });
     } else if (msg.type === "showdiff") {
       const f = state.review.findings.find((x) => x.id === msg.id);
       if (f) {
         await showFixInEditor(state.root, f, () => {
           // Swap the finding's button for an "applied" note without re-rendering (keeps scroll/expansion).
-          panel.webview.postMessage({ type: "applied", id: f.id }).then(undefined, () => {});
+          postToPanel(panel, state, { type: "applied", id: f.id });
+          persistReview(state);
         });
       }
     } else if (msg.type === "download") {
       await downloadReport(state);
     } else if (msg.type === "deploy") {
-      const result = await deploy(state.root, state.deployPaths, state.snapshot);
+      if (state.deploying) return;
+      state.deploying = true;
+      postToPanel(panel, state, { type: "deploying", busy: true });
+      const askClaude = () => {
+        if (!state.lastDeployFailure || state.panelDisposed) return;
+        panel.reveal(undefined, false);
+        postToPanel(panel, state, { type: "openChat", thread: "all" });
+        sendChat(panel, state, "all", deployFixPrompt(state.lastDeployFailure));
+      };
+      let result;
+      try {
+        result = await deploy(state.root, state.deployPaths, state.snapshot, {
+          askClaude,
+          onFailure: (outcome) => {
+            state.lastDeployFailure = outcome;
+            postToPanel(panel, state, { type: "deployResult", html: renderDeployFailureHtml(outcome) });
+          }
+        });
+      } finally {
+        state.deploying = false;
+        postToPanel(panel, state, { type: "deploying", busy: false });
+      }
+      if (result === true) {
+        state.lastDeployFailure = undefined;
+        postToPanel(panel, state, { type: "deployResult", html: "" });
+      }
       if (result === "changed") {
         // Code edited (or a fix applied) after this review: review the current code before deploying it.
         vscode.window.showInformationMessage("The code changed since this review, so Claude is reviewing it again before deploying.");
         panel.dispose();
-        reviewAndDeploy(context, state.uri, state.uris, state.instructions, state.dismissed);
+        reviewAndDeploy(context, state.uri, state.uris, state.instructions, state.dismissed, { fresh: true });
       } else if (result) panel.dispose();
+    } else if (msg.type === "deployAsk") {
+      if (state.lastDeployFailure && !state.chatJob) sendChat(panel, state, "all", deployFixPrompt(state.lastDeployFailure));
+    } else if (msg.type === "deployDetails") {
+      deployOutput().show(true);
+    } else if (msg.type === "deployHide") {
+      state.lastDeployFailure = undefined;
+    } else if (msg.type === "changeModel") {
+      await changeModel(msg.target === "chat" ? "chat" : "review");
     } else if (msg.type === "rereview") {
       panel.dispose();
-      reviewAndDeploy(context, state.uri, state.uris, state.instructions, state.dismissed);
+      reviewAndDeploy(context, state.uri, state.uris, state.instructions, state.dismissed, { fresh: true });
     } else if (msg.type === "cancel") {
       panel.dispose();
     }
   });
+}
+
+// --- Chat about the review -------------------------------------------------
+//
+// The results panel has a chat: one thread for the whole review ("all") and one per finding
+// (keyed by finding id), opened from the 💬 button on the finding. Claude answers questions and
+// proposes code changes as exact edits, shown as diffs with Apply / Show in editor buttons (or
+// applied straight away with "Apply changes automatically"). Edits are limited to the reviewed files.
+
+let nextChatMsgId = 1;
+let nextEditId = 1;
+
+function postToPanel(panel, state, message) {
+  if (state.panelDisposed) return;
+  try {
+    panel.webview.postMessage(message).then(undefined, () => {});
+  } catch {
+    /* disposed */
+  }
+}
+
+function chatThread(state, key) {
+  return (state.chats[key] = state.chats[key] || []);
+}
+
+/** Open findings in panel order, with the number the panel shows. */
+function numberedFindings(state) {
+  return sortedFindings(state.review);
+}
+
+/** "#3" for an open finding, or a description for a dismissed one. */
+function findingLabel(state, id) {
+  const n = numberedFindings(state).findIndex((f) => f.id === id);
+  if (n !== -1) return `#${n + 1}`;
+  return (state.dismissed || []).some((f) => f.id === id) ? "a dismissed finding" : "";
+}
+
+function findingById(state, id) {
+  return state.review.findings.find((f) => f.id === id) || (state.dismissed || []).find((f) => f.id === id);
+}
+
+/** A chat thread key the panel can show: "all", or the id of an open or dismissed finding. */
+function validThread(state, key) {
+  return key !== "all" && findingById(state, Number(key)) ? String(Number(key)) : "all";
+}
+
+function userMessageCount(state, key) {
+  return ((state.chats || {})[key] || []).filter((m) => m.role === "user").length;
+}
+
+/** A chat edit in the shape locateFix / showFixInEditor / writeFix use. */
+function editAsFix(e) {
+  return {
+    file: e.file,
+    fixStartLine: e.startLine,
+    fixEndLine: e.endLine,
+    originalCode: e.originalCode,
+    replacementCode: e.replacementCode,
+    suggestedCode: "",
+    title: e.description || "Change from chat"
+  };
+}
+
+/** Check an edit Claude proposed: it must quote existing code in one of the reviewed files. */
+function normalizeEdit(state, raw, numbering) {
+  const file = String(raw.file || "").replace(/\\/g, "/").replace(/^\.?\//, "");
+  const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const reviewed = state.files.map((f) => relPath(state.root, f)).find((r) => same(r, file));
+  const finding = numbering[Number(raw.findingNumber) - 1];
+  const e = {
+    id: nextEditId++,
+    file: reviewed || file,
+    startLine: Number(raw.startLine) || 0,
+    endLine: Number(raw.endLine) || Number(raw.startLine) || 0,
+    originalCode: String(raw.originalCode || ""),
+    replacementCode: String(raw.replacementCode == null ? "" : raw.replacementCode),
+    description: String(raw.description || ""),
+    findingId: finding ? finding.id : 0,
+    findingNumber: finding ? Number(raw.findingNumber) : 0,
+    status: "pending",
+    note: ""
+  };
+  if (!reviewed) {
+    e.status = "invalid";
+    e.note = `${file || "This file"} isn't part of this review, so the change can't be applied from here.`;
+  } else if (!hasFix(editAsFix(e))) {
+    e.status = "invalid";
+    e.note = "Claude didn't quote the exact code to replace, so this change can't be applied automatically.";
+  }
+  return e;
+}
+
+function findEdit(state, id) {
+  for (const thread of Object.values(state.chats)) {
+    for (const m of thread) {
+      const e = (m.edits || []).find((x) => x.id === id);
+      if (e) return { e, m };
+    }
+  }
+  return {};
+}
+
+function findChatMessage(state, id) {
+  for (const thread of Object.values(state.chats)) {
+    const m = thread.find((x) => x.id === id);
+    if (m) return m;
+  }
+  return undefined;
+}
+
+/** A chat edit was written to its file: mark it, and the finding it addresses, as applied. */
+function markEditApplied(panel, state, e) {
+  e.status = "applied";
+  e.note = "";
+  const f = state.review.findings.find((x) => x.id === e.findingId);
+  if (f && !f.applied) {
+    f.applied = true;
+    postToPanel(panel, state, { type: "applied", id: f.id });
+  }
+}
+
+/** Apply a chat message's pending edits one after another. Returns how many were applied. */
+async function applyChatEdits(panel, state, edits) {
+  let applied = 0;
+  for (const e of edits) {
+    if (e.status !== "pending") continue;
+    const result = await writeFix(state.root, editAsFix(e));
+    if (result.cancelled) break;
+    if (result.error) {
+      e.status = "failed";
+      e.note = result.error;
+      continue;
+    }
+    markEditApplied(panel, state, e);
+    applied++;
+  }
+  if (applied) vscode.window.setStatusBarMessage(`$(check) Applied ${applied} change(s) from the Claude chat`, 5000);
+  return applied;
+}
+
+function refreshChatMessage(panel, state, m) {
+  postToPanel(panel, state, { type: "chatMessageUpdate", id: m.id, html: renderChatMessage(state, m) });
+  persistReview(state);
+}
+
+/** A setting's value only if someone set it (folder, workspace or user settings), not the extension default. */
+function explicitSetting(key) {
+  const i = cfg().inspect(key);
+  if (!i) return undefined;
+  const v = [i.workspaceFolderValue, i.workspaceValue, i.globalValue].find((x) => x !== undefined && x !== "");
+  return v === undefined ? undefined : v;
+}
+
+/**
+ * Claude Code's own model / effort for this project: .claude/settings.local.json, then
+ * .claude/settings.json, then ~/.claude/settings.json (the first file that sets it wins).
+ */
+function claudeCodeSetting(root, pick) {
+  const files = [
+    root && path.join(root, ".claude", "settings.local.json"),
+    root && path.join(root, ".claude", "settings.json"),
+    path.join(os.homedir(), ".claude", "settings.json")
+  ].filter(Boolean);
+  for (const file of files) {
+    try {
+      const value = pick(JSON.parse(fs.readFileSync(file, "utf8")) || {});
+      if (typeof value === "string" && value.trim()) return { value: value.trim(), file };
+    } catch {
+      /* missing or unreadable */
+    }
+  }
+  return undefined;
+}
+
+const shortPath = (root, file) =>
+  root && isInside(file, root) ? relPath(root, file) : file.replace(os.homedir(), "~").split(path.sep).join("/");
+
+/**
+ * Model and effort for the chat, from the first place that sets them:
+ *   1. reviewDeploy.chatModel / reviewDeploy.chatEffort
+ *   2. reviewDeploy.model / reviewDeploy.effort, as set for this project (workspace) or by you (user settings)
+ *   3. Claude Code's settings for this project (.claude/settings*.json, then ~/.claude/settings.json)
+ *   4. the extension's defaults
+ */
+function chatModelSettings(root) {
+  let model, modelSource;
+  const chatModel = explicitSetting("chatModel");
+  const reviewModel = explicitSetting("model");
+  const ccModel = claudeCodeSetting(root, (s) => s.model);
+  if (chatModel) [model, modelSource] = [chatModel, "reviewDeploy.chatModel setting"];
+  else if (reviewModel) [model, modelSource] = [reviewModel, "reviewDeploy.model setting (same as the review)"];
+  else if (ccModel) [model, modelSource] = [ccModel.value, `Claude Code settings in ${shortPath(root, ccModel.file)}`];
+  else [model, modelSource] = [cfg().get("model") || core.DEFAULT_SETTINGS.model, "extension default (same as the review)"];
+
+  let effort, effortSource;
+  const chatEffort = explicitSetting("chatEffort");
+  const reviewEffort = explicitSetting("effort");
+  const ccEffort = claudeCodeSetting(root, (s) => (s.modelSettings && s.modelSettings[model] && s.modelSettings[model].effortLevel) || s.effortLevel);
+  if (chatEffort) [effort, effortSource] = [chatEffort, "reviewDeploy.chatEffort setting"];
+  else if (reviewEffort) [effort, effortSource] = [reviewEffort, "reviewDeploy.effort setting (same as the review)"];
+  else if (ccEffort) [effort, effortSource] = [ccEffort.value, `Claude Code settings in ${shortPath(root, ccEffort.file)}`];
+  else [effort, effortSource] = [cfg().get("effort") || core.DEFAULT_SETTINGS.effort, "extension default (same as the review)"];
+
+  return { model, effort, modelSource, effortSource };
+}
+
+// --- Choosing the Claude model ------------------------------------------------
+
+const MODEL_CHOICES = [
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5", detail: "Most thorough: best for reviews of complex or security-sensitive code" },
+  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", detail: "Balanced speed, depth and cost" },
+  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", detail: "Fastest and lowest cost: good for quick questions in the chat" },
+  { id: "claude-fable-5-2", label: "Claude Fable 5.2", detail: "" }
+];
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/** The model and effort the next review will use. */
+function reviewModelSettings() {
+  return { model: cfg().get("model") || core.DEFAULT_SETTINGS.model, effort: cfg().get("effort") || core.DEFAULT_SETTINGS.effort };
+}
+
+/**
+ * Let the developer pick the Claude model (and effort) for reviews or for the chat.
+ * Saved in this project's workspace settings (.vscode/settings.json).
+ * target: "review" | "chat" | undefined (ask which)
+ */
+async function changeModel(target) {
+  const root = workspaceRoot();
+  if (!target) {
+    const r = reviewModelSettings();
+    const c = chatModelSettings(root);
+    const pick = await vscode.window.showQuickPick(
+      [
+        { label: "$(checklist) Model for reviews", description: `${r.model} · ${r.effort}`, target: "review" },
+        { label: "$(comment-discussion) Model for the chat", description: `${c.model} · ${c.effort}`, target: "chat" }
+      ],
+      { title: "Change the Claude model" }
+    );
+    if (!pick) return;
+    target = pick.target;
+  }
+
+  const current = target === "chat" ? chatModelSettings(root) : reviewModelSettings();
+  const chatOwn = target === "chat" && explicitSetting("chatModel");
+  const items = [];
+  if (target === "chat") {
+    items.push({
+      label: `${chatOwn ? "" : "$(check) "}Same as the project`,
+      description: "reviewDeploy.model, else Claude Code's project settings",
+      inherit: true
+    });
+    items.push({ label: "", kind: vscode.QuickPickItemKind.Separator });
+  }
+  for (const m of MODEL_CHOICES) {
+    const isCurrent = current.model === m.id && (target !== "chat" || chatOwn);
+    items.push({ label: `${isCurrent ? "$(check) " : ""}${m.label}`, description: m.id, detail: m.detail || undefined, id: m.id });
+  }
+  const known = MODEL_CHOICES.some((m) => m.id === current.model);
+  if (!known && (target !== "chat" || chatOwn)) {
+    items.push({ label: `$(check) ${current.model}`, description: "current", id: current.model });
+  }
+  items.push({ label: "$(edit) Other model ID…", other: true });
+
+  const pick = await vscode.window.showQuickPick(items, {
+    title: target === "chat" ? "Claude model for the chat" : "Claude model for reviews",
+    placeHolder: `Now: ${current.model} · effort ${current.effort}. Saved for this project.`
+  });
+  if (!pick) return;
+  let model = pick.id;
+  if (pick.other) {
+    model = await vscode.window.showInputBox({
+      title: "Claude model ID",
+      prompt: "A model ID or alias that Claude Code accepts, for example claude-opus-5-5 or sonnet",
+      value: current.model,
+      ignoreFocusOut: true,
+      validateInput: (v) => (/^[\w.:@\-[\]]+$/.test(v.trim()) ? undefined : "Enter a model ID without spaces")
+    });
+    if (!model) return;
+    model = model.trim();
+  }
+
+  const effortItems = [
+    { label: `$(arrow-right) Keep effort: ${current.effort}`, keep: true },
+    ...(target === "chat" ? [{ label: "Same as the project", inherit: true }] : []),
+    ...EFFORTS.map((e) => ({
+      label: `${e === current.effort ? "$(check) " : ""}${e}`,
+      description: { low: "fastest", medium: "", high: "thorough", xhigh: "very thorough", max: "slowest, most tokens" }[e],
+      effort: e
+    }))
+  ];
+  const effortPick = await vscode.window.showQuickPick(effortItems, {
+    title: "Effort: how deeply Claude thinks",
+    placeHolder: "Higher effort is more thorough but slower and uses more tokens. Esc keeps the current effort."
+  });
+
+  const target_ = vscode.ConfigurationTarget.Workspace;
+  const modelKey = target === "chat" ? "chatModel" : "model";
+  const effortKey = target === "chat" ? "chatEffort" : "effort";
+  try {
+    await cfg().update(modelKey, pick.inherit ? undefined : model, target_);
+    if (effortPick && !effortPick.keep) await cfg().update(effortKey, effortPick.inherit ? undefined : effortPick.effort, target_);
+  } catch (err) {
+    return vscode.window.showErrorMessage(`Could not save the model setting: ${err && err.message ? err.message : err}`);
+  }
+  const now = target === "chat" ? chatModelSettings(root) : reviewModelSettings();
+  vscode.window.showInformationMessage(
+    target === "chat"
+      ? `The chat now uses ${now.model} (effort ${now.effort}) in this project.`
+      : `Reviews now use ${now.model} (effort ${now.effort}) in this project. Click Re-review to review again with it.`
+  );
+}
+
+/** Update the model shown in open results panels after a settings change. */
+function refreshPanelModels() {
+  for (const { panel, state } of openPanels.values()) {
+    postToPanel(panel, state, { type: "models", review: reviewModelChipHtml(), chat: chatModelChipHtml(state.root) });
+  }
+}
+
+/** "Next review: model · effort" at the top of the results panel; click to change it. */
+function reviewModelChipHtml() {
+  const r = reviewModelSettings();
+  return `<button class="model-chip" data-target="review" title="Change the Claude model for reviews (saved for this project)">⚙ Next review: ${esc(r.model)} · ${esc(r.effort)}</button>`;
+}
+
+function chatModelChipHtml(root) {
+  const m = chatModelSettings(root);
+  // Short name ("Opus 5.5") so it fits on the header line; the full ID is in the tooltip.
+  const known = MODEL_CHOICES.find((c) => c.id === m.model);
+  const short = known ? known.label.replace(/^Claude /, "") : m.model.replace(/^claude-/, "");
+  return `<button class="chat-model model-chip" data-target="chat" title="${esc(`Chat model: ${m.model} (${m.modelSource}).\nEffort: ${m.effort} (${m.effortSource}).\nClick to change.`)}">${esc(short)} · ${esc(m.effort)} ▾</button>`;
+}
+
+function chatErrorText(err) {
+  const msg = String(err && err.message ? err.message : err);
+  if (msg === "CLAUDE_NOT_FOUND") {
+    return "Claude Code CLI not found. Install Claude Code, or set 'reviewDeploy.claudePath' to the full path of claude.exe.";
+  }
+  if (/log ?in|not logged|authenticat|\/login/i.test(msg)) {
+    return "Claude Code is not signed in. Run `claude` in a terminal and sign in, then try again.";
+  }
+  return `Claude couldn't answer: ${msg}`;
+}
+
+async function handleChatMessage(context, panel, state, msg) {
+  if (msg.type === "chat") return sendChat(panel, state, msg.thread, msg.text);
+  if (msg.type === "chatStop") {
+    if (state.chatJob && state.chatJob.cancel) state.chatJob.cancel();
+    return;
+  }
+  if (msg.type === "chatAutoApply") {
+    state.chatAutoApply = Boolean(msg.value);
+    return context.globalState.update("chatAutoApply", state.chatAutoApply);
+  }
+  if (msg.type === "chatResize") {
+    const h = Number(msg.height);
+    if (!(h > 0)) return;
+    state.chatHeight = Math.min(CHAT_MAX_HEIGHT, Math.max(CHAT_MIN_HEIGHT, h));
+    return context.globalState.update("chatHeight", state.chatHeight);
+  }
+  if (msg.type === "applyEdit" || msg.type === "applyAll") {
+    const m = msg.type === "applyAll" ? findChatMessage(state, Number(msg.id)) : findEdit(state, Number(msg.id)).m;
+    if (!m) return;
+    const edits = msg.type === "applyAll" ? m.edits || [] : [findEdit(state, Number(msg.id)).e];
+    await applyChatEdits(panel, state, edits);
+    return refreshChatMessage(panel, state, m);
+  }
+  if (msg.type === "showEdit") {
+    const { e, m } = findEdit(state, Number(msg.id));
+    if (!e || e.status !== "pending") return;
+    await showFixInEditor(state.root, editAsFix(e), () => {
+      markEditApplied(panel, state, e);
+      refreshChatMessage(panel, state, m);
+    });
+  }
+}
+
+/** Send one chat message to Claude and show the reply (and its proposed edits) in the thread. */
+async function sendChat(panel, state, thread, text) {
+  text = String(text || "").trim();
+  if (!text || state.chatJob) return;
+  const key = validThread(state, thread);
+  const history = chatThread(state, key).slice();
+
+  const userMsg = { id: nextChatMsgId++, role: "user", text };
+  chatThread(state, key).push(userMsg);
+  const append = (m) =>
+    postToPanel(panel, state, {
+      type: "chatMessage",
+      thread: key,
+      html: renderChatMessage(state, m),
+      count: userMessageCount(state, key)
+    });
+  append(userMsg);
+
+  const job = (state.chatJob = {});
+  postToPanel(panel, state, { type: "chatBusy", busy: true });
+
+  // Number findings as the panel shows them, so "finding 3" means the same thing to both.
+  const numbering = numberedFindings(state);
+  const findings = numbering.map((f, i) => ({
+    ...f,
+    number: i + 1,
+    status: f.applied ? "fix applied, not re-reviewed yet" : "open"
+  }));
+  const focusFinding = key === "all" ? undefined : findingById(state, Number(key));
+  const focusNumber = focusFinding ? numbering.indexOf(focusFinding) + 1 : 0;
+  const focus = !focusFinding ? null : focusNumber ? { number: focusNumber } : { title: focusFinding.title, dismissed: true };
+  const withNumbers = history.map((m) =>
+    m.edits ? { ...m, edits: m.edits.map((e) => ({ ...e, findingNumber: Number(findingLabel(state, e.findingId).slice(1)) || 0 })) } : m
+  );
+
+  try {
+    const result = await core.runChat(
+      state.root,
+      {
+        files: state.files,
+        rules: loadRules(state.root),
+        instructions: state.instructions,
+        findings,
+        dismissed: state.dismissed || [],
+        focus,
+        history: withNumbers,
+        message: text
+      },
+      (() => {
+        const { model, effort } = chatModelSettings(state.root);
+        return { ...reviewSettings(), model, effort, onCancel: (fn) => (job.cancel = fn) };
+      })()
+    );
+    const reply = {
+      id: nextChatMsgId++,
+      role: "assistant",
+      text: String(result.reply || ""),
+      edits: (result.edits || []).map((e) => normalizeEdit(state, e, numbering))
+    };
+    chatThread(state, key).push(reply);
+    if (state.chatAutoApply && !state.panelDisposed) await applyChatEdits(panel, state, reply.edits);
+    append(reply);
+  } catch (err) {
+    const note = { id: nextChatMsgId++, role: "error", text: err instanceof CancelledError ? "Stopped." : chatErrorText(err) };
+    chatThread(state, key).push(note);
+    append(note);
+  } finally {
+    state.chatJob = undefined;
+    postToPanel(panel, state, { type: "chatBusy", busy: false });
+    persistReview(state);
+  }
+}
+
+/** Claude's reply as HTML: escaped text with fenced code blocks, `inline code` and **bold**. */
+function chatTextHtml(s) {
+  return String(s || "")
+    .split(/```[^\n`]*\n?([\s\S]*?)```/g)
+    .map((part, i) =>
+      i % 2
+        ? `<pre><code>${esc(part.replace(/\n$/, ""))}</code></pre>`
+        : esc(part.replace(/^\n+|\n+$/g, ""))
+            .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+            .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+            .replace(/\n/g, "<br>")
+    )
+    .join("");
+}
+
+const codeLines = (s) => (s === "" ? [] : toLines(s));
+
+function renderEditHtml(state, e) {
+  const live = e.status === "pending" || e.status === "failed" ? fixDiff(state.root, editAsFix(e)) : null;
+  const lines = live ? live.lines : lineDiff(codeLines(e.originalCode), codeLines(e.replacementCode), e.startLine || 1);
+  const range = e.startLine > 0 ? `:${e.startLine}${e.endLine > e.startLine ? `-${e.endLine}` : ""}` : "";
+  const label = e.findingId ? findingLabel(state, e.findingId) : "";
+  let footer;
+  if (e.status === "pending") {
+    footer = `<button class="applyEdit primary" data-edit="${e.id}">✓ Apply</button>
+      <button class="showEdit" data-edit="${e.id}">⇄ Show in editor</button>`;
+  } else if (e.status === "applied") {
+    footer = `<span class="applied">✓ Applied to ${esc(path.basename(e.file))}</span>`;
+  } else {
+    footer = `<span class="stale">⚠ ${esc(e.note)}</span>`;
+  }
+  return `<div class="edit" data-edit="${e.id}">
+      <div class="edit-head"><code>${esc(e.file)}${range}</code>${label ? ` <span class="for">${esc(label)}</span>` : ""}
+        ${e.description ? `<div>${esc(e.description)}</div>` : ""}</div>
+      ${live && live.stale && e.status === "pending" ? `<div class="stale">⚠ This code has changed since Claude proposed the edit. Ask again for an up-to-date change.</div>` : ""}
+      <div class="diff">${diffRowsHtml(lines)}</div>
+      <div class="edit-actions">${footer}</div>
+    </div>`;
+}
+
+function renderChatMessage(state, m) {
+  if (m.role === "user") {
+    return `<div class="msg user" data-msg="${m.id}"><div class="who">You</div><div class="text plain">${esc(m.text)}</div></div>`;
+  }
+  if (m.role === "error") {
+    return `<div class="msg error" data-msg="${m.id}"><div class="text">${esc(m.text)}</div></div>`;
+  }
+  const pending = (m.edits || []).filter((e) => e.status === "pending");
+  return `<div class="msg claude" data-msg="${m.id}"><div class="who">Claude</div>
+    ${m.text ? `<div class="text">${chatTextHtml(m.text)}</div>` : ""}
+    ${(m.edits || []).map((e) => renderEditHtml(state, e)).join("")}
+    ${pending.length > 1 ? `<button class="applyAll primary" data-msg="${m.id}">✓ Apply all ${pending.length} changes</button>` : ""}
+  </div>`;
+}
+
+const CHAT_HINTS = {
+  all: "Chat about the whole review. For example: “Fix all the high findings”, “Explain the security findings”, " +
+    "“Don't use a custom label for this, keep the string”.",
+  finding: "Chat about this finding. For example: “Why is this a problem?”, “I don't want that change, use a Map instead”, " +
+    "“Apply it, but keep the debug log”."
+};
+
+// Chat pane height, as a share of the results panel's height.
+const CHAT_DEFAULT_HEIGHT = 0.6;
+const CHAT_MIN_HEIGHT = 0.2;
+const CHAT_MAX_HEIGHT = 0.96;
+
+/** Short name of what a review covers: "Foo.cls", "myComponent", … (without -meta.xml files). */
+function reviewName(state) {
+  const names = state.deployPaths.filter((p) => !p.endsWith("-meta.xml")).map((p) => path.basename(p));
+  return (names.length ? names : state.deployPaths.map((p) => path.basename(p))).join(", ");
+}
+
+/** The chat pane of the results panel: every thread is rendered, the active one is shown. */
+function renderChatPane(state, view) {
+  const findings = numberedFindings(state);
+  const dismissed = state.dismissed || [];
+  const chatView = (view && view.chat) || {};
+  const active = validThread(state, chatView.thread || "all");
+  const short = (s) => (s.length > 70 ? s.slice(0, 67) + "…" : s);
+
+  // The full title and location go in each option's tooltip (shown on the dropdown when hovered).
+  const where = (f) => `${f.file}${f.line > 0 ? `:${f.line}` : ""}`;
+  const tip = (f, label) => esc(`${label} ${f.title}\n${where(f)}`);
+  const options = [
+    `<option value="all" data-tip="${esc(`Whole review: all findings in ${reviewName(state)}`)}">Whole review</option>`,
+    ...findings.map(
+      (f, i) => `<option value="${f.id}" data-tip="${tip(f, `#${i + 1} [${f.severity.toUpperCase()}]`)}">#${i + 1} [${f.severity.toUpperCase()}] ${esc(short(f.title))}</option>`
+    ),
+    ...dismissed.map((f) => `<option value="${f.id}" data-tip="${tip(f, "(dismissed)")}">(dismissed) ${esc(short(f.title))}</option>`)
+  ].join("");
+
+  const threads = ["all", ...findings.map((f) => String(f.id)), ...dismissed.map((f) => String(f.id))]
+    .map((key) => {
+      const msgs = state.chats[key] || [];
+      const body = msgs.length
+        ? msgs.map((m) => renderChatMessage(state, m)).join("")
+        : `<div class="hint">${esc(key === "all" ? CHAT_HINTS.all : CHAT_HINTS.finding)}</div>`;
+      return `<div class="thread" data-thread="${key}"${key === active ? "" : " hidden"}>${body}</div>`;
+    })
+    .join("");
+
+  // Height as a share of the panel, so it scales when the panel is resized; remembered across panels.
+  const height = Math.min(CHAT_MAX_HEIGHT, Math.max(CHAT_MIN_HEIGHT, Number(state.chatHeight) || CHAT_DEFAULT_HEIGHT));
+  return `<div id="chat"${chatView.open ? "" : " hidden"} data-active="${active}" style="height: ${(height * 100).toFixed(1)}vh">
+    <div id="chatResizer" title="Drag to resize the chat. Double-click to maximize or restore."><span class="grip"></span></div>
+    <div class="chat-head">
+      <label class="chat-title" for="chatCtx">💬 Chat about</label>
+      <select id="chatCtx">${options.replace(`value="${active}"`, `value="${active}" selected`)}</select>
+      <span id="chatModelChip">${chatModelChipHtml(state.root)}</span>
+      <button id="chatMax" class="icon" title="Maximize chat">⤢</button>
+      <button id="chatClose" class="icon" title="Close chat">✕</button>
+    </div>
+    <div class="chat-log" id="chatLog">${threads}</div>
+    <div class="chat-busy" id="chatBusy"${state.chatJob ? "" : " hidden"}><span class="spinner"></span> Claude is thinking… <button id="chatStop">Stop</button></div>
+    <div class="chat-form">
+      <div class="chat-input-row">
+        <textarea id="chatInput" rows="2" placeholder="Ask about the findings, or tell Claude what to change… (Enter to send, Shift+Enter for a new line)">${esc(chatView.draft || "")}</textarea>
+        <button class="primary send" id="chatSend" title="Send (Enter)" aria-label="Send"${state.chatJob ? " disabled" : ""}>
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 1.5 13.5 7l-1.4 1.4L9 5.3V14.5H7V5.3L3.9 8.4 2.5 7z"/></svg>
+        </button>
+      </div>
+      <div class="chat-form-row">
+        <label title="On: Claude's proposed changes are written to the files and saved as soon as it replies. Off: they're shown as diffs and nothing changes until you click Apply."><input type="checkbox" id="autoApply"${state.chatAutoApply ? " checked" : ""}> Apply changes automatically</label>
+      </div>
+    </div>
+  </div>`;
 }
 
 // --- Suggested fixes as diffs ----------------------------------------------
@@ -1198,16 +2458,18 @@ function activeFixUri() {
   return ed && ed.document.uri.scheme === FIX_SCHEME ? ed.document.uri : undefined;
 }
 
-/** Write a suggested fix into the real file (from the diff editor's "Apply Changes" button). */
-async function applyFix(uri) {
-  if (!(uri instanceof vscode.Uri) || uri.scheme !== FIX_SCHEME) uri = activeFixUri();
-  const entry = uri && fixDocs.get(uri.toString());
-  if (!entry) {
-    return vscode.window.showWarningMessage("Open a suggested fix with \"Show changes in editor\" first.");
-  }
-  const { root, finding: f } = entry;
+/**
+ * Write a fix (a finding's or a chat edit's) into its file and save it.
+ * Returns { doc, loc }, or { error, stale? } if it can't be applied, or { cancelled } if the user declined.
+ */
+async function writeFix(root, f) {
   const abs = path.join(root, f.file);
-  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
+  let doc;
+  try {
+    doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
+  } catch {
+    return { error: `Could not open ${f.file}.` };
+  }
 
   // The fix is located against the file on disk, so unsaved edits must be saved first.
   if (doc.isDirty) {
@@ -1216,22 +2478,39 @@ async function applyFix(uri) {
       { modal: true },
       "Save and Apply"
     );
-    if (choice !== "Save and Apply") return;
-    if (!(await doc.save())) return;
+    if (choice !== "Save and Apply" || !(await doc.save())) return { cancelled: true };
   }
 
   const loc = locateFix(root, f);
   if (!loc) {
-    return vscode.window.showWarningMessage(
-      `The code this fix applies to has changed (${f.file}:${f.fixStartLine}), or the fix was already applied. Re-review to get an up-to-date fix.`
-    );
+    return {
+      stale: true,
+      error: `The code this change applies to has changed (${f.file}:${f.fixStartLine}), or the change was already applied.`
+    };
   }
 
   const edit = new vscode.WorkspaceEdit();
   edit.replace(doc.uri, new vscode.Range(new vscode.Position(0, 0), doc.lineAt(doc.lineCount - 1).range.end), loc.newText);
   if (!(await vscode.workspace.applyEdit(edit)) || !(await doc.save())) {
-    return vscode.window.showErrorMessage(`Could not apply the fix to ${f.file}.`);
+    return { error: `Could not apply the change to ${f.file}.` };
   }
+  return { doc, loc };
+}
+
+/** Write a suggested fix into the real file (from the diff editor's "Apply Changes" button). */
+async function applyFix(uri) {
+  if (!(uri instanceof vscode.Uri) || uri.scheme !== FIX_SCHEME) uri = activeFixUri();
+  const entry = uri && fixDocs.get(uri.toString());
+  if (!entry) {
+    return vscode.window.showWarningMessage("Open a suggested fix with \"Show changes in editor\" first.");
+  }
+  const { root, finding: f } = entry;
+  const result = await writeFix(root, f);
+  if (result.cancelled) return;
+  if (result.error) {
+    return vscode.window.showWarningMessage(`${result.error}${result.stale ? " Re-review to get an up-to-date fix." : ""}`);
+  }
+  const { doc, loc } = result;
   f.applied = true;
   fixDocs.delete(uri.toString());
 
@@ -1272,6 +2551,306 @@ function severityCounts(findings) {
 
 function componentLabel(deployPaths) {
   return deployPaths.map((p) => path.basename(p)).join(", ");
+}
+
+// --- Overrides & bypasses ----------------------------------------------------
+//
+// Shown in the panel and in every downloaded report, so anyone reading a review can see what was
+// overridden or bypassed, by whom and when. Two sections:
+//   - "Findings bypassed by overrides": the review findings the overrides affected: hidden or
+//     downgraded by personal rules / instructions (reported by Claude), no longer blocking because
+//     of weakened gate settings, and dismissed by a developer.
+//   - "Override details": the overrides themselves: personal rules, gate settings, instructions.
+
+const OVERRIDDEN_BY = {
+  personal_rule: "Personal rule override",
+  personal_severity_rule: "Personal severity rule",
+  instructions: "One-off instructions"
+};
+
+/** Was this dismissed finding blocking deployment? Older dismissals didn't record it, so work it out. */
+function wasBlocking(f) {
+  if (typeof f.wasBlocking === "boolean") return f.wasBlocking;
+  return Boolean(f.severity) && blockingFindings({ findings: [f] }).length > 0;
+}
+
+function bypassInfo(state) {
+  const o = state.overrides || {};
+  const dismissed = state.dismissed || [];
+  const findings = (state.review && state.review.findings) || [];
+  // Findings that would block deployment with the default gate, but didn't with this review's settings.
+  const blocking = Array.isArray(o.blockingSeverities) ? o.blockingSeverities : cfg().get("blockingSeverities") || [];
+  const defaults = core.DEFAULT_SETTINGS.blockingSeverities;
+  const gateAffected = sortedFindings({ findings }).filter(
+    (f) => defaults.includes(f.severity) && !blocking.includes(f.severity)
+  );
+  const overridden = ((state.review && state.review.overriddenFindings) || [])
+    .slice()
+    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  return {
+    dismissed,
+    blockingDismissed: dismissed.filter(wasBlocking),
+    overridden,
+    // Whether Claude was asked for overridden findings (reviews from before this feature weren't).
+    overriddenChecked: Boolean(state.review && Array.isArray(state.review.overriddenFindings)),
+    gateAffected,
+    personal: o.personalRules,
+    settings: o.settings || [],
+    instructions: String(state.instructions || "").trim()
+  };
+}
+
+function affectedCount(b) {
+  return b.overridden.length + b.gateAffected.length + b.dismissed.length;
+}
+
+function detailCount(b) {
+  return (b.personal ? 1 : 0) + b.settings.length + (b.instructions ? 1 : 0);
+}
+
+function bypassCount(state) {
+  const b = bypassInfo(state);
+  return affectedCount(b) + detailCount(b);
+}
+
+/** One line for the banner at the top of the review. */
+function bypassSummaryText(b) {
+  const findings = [
+    b.overridden.length && `${b.overridden.length} hidden or downgraded by overrides`,
+    b.gateAffected.length && `${b.gateAffected.length} not blocking because of gate settings`,
+    b.dismissed.length && `${b.dismissed.length} dismissed${b.blockingDismissed.length ? ` (${b.blockingDismissed.length} of them blocking deployment)` : ""}`
+  ].filter(Boolean);
+  const overrides = [
+    b.personal && "personal rule overrides",
+    b.settings.length && "gate settings below the defaults",
+    b.instructions && "one-off instructions"
+  ].filter(Boolean);
+  return [
+    findings.length && `${affectedCount(b)} finding(s) bypassed: ${findings.join(", ")}`,
+    overrides.length && `Overrides applied: ${overrides.join(", ")}`
+  ].filter(Boolean).join(". ");
+}
+
+/** Plain-text lines describing the personal rule overrides. */
+function personalOverrideLines(p) {
+  const lines = [];
+  if (p.replaced.length) lines.push(`Replaced team/standard rule sections: ${p.replaced.join(", ")}`);
+  if (p.removed.length) lines.push(`Removed team/standard rule sections: ${p.removed.join(", ")}`);
+  if (p.added) lines.push("Added personal rules that win over conflicting team rules");
+  for (const r of p.severityRules) {
+    lines.push(`Personal severity rule [${r.id}] ${r.severity}${r.category ? ` (${r.category.replace(/_/g, " ")})` : ""}: ${r.text}`);
+  }
+  if (!lines.length) lines.push("Personal rules file applied");
+  return lines;
+}
+
+function dismissedByText(f) {
+  if (!f.dismissedBy && !f.dismissedAt) return "dismissed (who and when not recorded)";
+  return `dismissed${f.dismissedBy ? ` by ${f.dismissedBy}` : ""}${f.dismissedAt ? ` on ${new Date(f.dismissedAt).toLocaleString()}` : ""}`;
+}
+
+const sevOf = (f) => (SEVERITY_ORDER[f.severity] === undefined ? "unknown" : f.severity);
+const whereOf = (f) => `${f.file}${f.line > 0 ? `:${f.line}` : ""}`;
+const reportedAs = (f) =>
+  f.reportedSeverity === "not_reported" ? "not reported in this review" : `reported as ${f.reportedSeverity} instead`;
+
+function locHtml(f, forExport) {
+  return forExport
+    ? `<code class="loc">${esc(whereOf(f))}</code>`
+    : `<a href="#" class="loc" data-file="${esc(f.file)}" data-line="${f.line}">${esc(whereOf(f))}</a>`;
+}
+
+/** Section 1: the review findings the overrides affected. */
+function bypassedFindingsHtml(state, forExport) {
+  const b = bypassInfo(state);
+  const total = affectedCount(b);
+  const canHide = b.personal || b.instructions;
+  if (!total && !(canHide && b.overriddenChecked)) return "";
+  const parts = [];
+
+  if (b.overridden.length) {
+    parts.push(`<h4>Hidden or downgraded by overrides (${b.overridden.length})</h4>
+    <p class="bp-note">Issues the team's rules would have reported (or reported higher), but which this review left out or lowered because of a personal rule or one-off instructions.</p>
+    ${b.overridden
+      .map(
+        (f) => `<div class="bp-finding">
+        <div class="bp-head"><span class="sev ${sevOf(f)}">${esc(sevOf(f))}</span>
+          <span class="title">${esc(f.title)}</span>
+          <span class="bp-tag">${esc(reportedAs(f))}</span></div>
+        ${locHtml(f, forExport)}
+        <p>${esc(f.description)}</p>
+        <table class="bp-why">
+          <tr><th>Bypassed by</th><td>${esc(OVERRIDDEN_BY[f.overriddenBy] || f.overriddenBy)}: ${esc(f.override)}</td></tr>
+          <tr><th>Team rule bypassed</th><td>${esc(f.teamRule)}</td></tr>
+        </table>
+      </div>`
+      )
+      .join("")}`);
+  } else if (canHide && b.overriddenChecked) {
+    parts.push(`<h4>Hidden or downgraded by overrides (0)</h4>
+    <p class="bp-note">Claude found no issues that the personal rules or instructions hid or downgraded in this review.</p>`);
+  }
+
+  if (b.gateAffected.length) {
+    parts.push(`<h4>Not blocking deployment because of gate settings (${b.gateAffected.length})</h4>
+    <p class="bp-note">These findings are listed above and would block deployment with the default gate (${esc(core.DEFAULT_SETTINGS.blockingSeverities.join(", "))}).</p>
+    <ul class="bp-list">${b.gateAffected
+      .map((f) => `<li><span class="sev ${sevOf(f)}">${esc(sevOf(f))}</span> ${esc(f.title)} <span class="where">${esc(whereOf(f))}</span></li>`)
+      .join("")}</ul>`);
+  }
+
+  if (b.dismissed.length) {
+    parts.push(`<h4>Dismissed by developer (${b.dismissed.length}${b.blockingDismissed.length ? `, ${b.blockingDismissed.length} of them blocking deployment` : ""})</h4>
+    <p class="bp-note">Dismissed findings no longer block deployment and are not reported again on re-review.</p>
+    <ul class="bp-list">${b.dismissed
+      .map(
+        (f) => `<li><span class="sev ${sevOf(f)}">${esc(sevOf(f))}</span>
+        ${wasBlocking(f) ? `<span class="bp-tag">⛔ was blocking deploy</span>` : ""}
+        ${esc(f.title)}
+        <span class="where">${esc(whereOf(f))}</span>
+        <div class="bp-who">${esc(dismissedByText(f))}</div>
+        ${forExport || f.id === undefined ? "" : `<button class="restore" data-id="${f.id}">↺ Restore</button>`}</li>`
+      )
+      .join("")}</ul>`);
+  }
+
+  const by = (state.overrides && state.overrides.by) || state.reviewedBy;
+  return `<section class="bypass" id="bypasses">
+    <h3>⚠ Findings bypassed by overrides (${total})</h3>
+    <p class="bp-note">Review findings that were hidden, downgraded, unblocked or dismissed${by ? ` (review run by ${esc(by)})` : ""}. See "Override details" below for the overrides themselves.</p>
+    ${parts.join("\n")}
+  </section>`;
+}
+
+/** Section 2: the overrides themselves (personal rules, gate settings, instructions). */
+function overrideDetailsHtml(state, forExport) {
+  const b = bypassInfo(state);
+  if (!detailCount(b)) return "";
+  const parts = [];
+  if (b.personal) {
+    parts.push(`<h4>Personal rule overrides</h4>
+    <p class="bp-note">These rules from ${esc(path.basename(b.personal.file))} applied to this review only and take precedence over the team's rules.</p>
+    <ul class="bp-list">${personalOverrideLines(b.personal).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+    ${b.personal.text ? `<details${forExport ? " open" : ""}><summary>Personal rules as applied</summary><pre><code>${esc(b.personal.text)}</code></pre></details>` : ""}`);
+  }
+  if (b.settings.length) {
+    parts.push(`<h4>Deployment gate settings</h4>
+    <ul class="bp-list">${b.settings.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>`);
+  }
+  if (b.instructions) {
+    parts.push(`<h4>One-off instructions</h4>
+    <p class="bp-note">Given for this review only; they take precedence over all rules.</p>
+    <pre><code>${esc(b.instructions)}</code></pre>`);
+  }
+  return `<section class="bypass details" id="override-details">
+    <h3>Override details (${detailCount(b)})</h3>
+    ${parts.join("\n")}
+  </section>`;
+}
+
+function bypassMarkdown(state) {
+  const b = bypassInfo(state);
+  const oneLine = (s) => String(s || "").replace(/\r?\n/g, " ");
+  const by = (state.overrides && state.overrides.by) || state.reviewedBy;
+  const canHide = b.personal || b.instructions;
+  const out = [];
+
+  if (affectedCount(b) || (canHide && b.overriddenChecked)) {
+    out.push(
+      `## ⚠ Findings bypassed by overrides (${affectedCount(b)})`,
+      "",
+      `Review findings that were hidden, downgraded, unblocked or dismissed${by ? ` (review run by ${by})` : ""}. See "Override details" below for the overrides themselves.`,
+      ""
+    );
+    if (b.overridden.length) {
+      out.push(
+        `### Hidden or downgraded by overrides (${b.overridden.length})`,
+        "",
+        "Issues the team's rules would have reported (or reported higher), but which this review left out or lowered because of a personal rule or one-off instructions.",
+        ""
+      );
+      b.overridden.forEach((f, i) => {
+        out.push(
+          `#### ${i + 1}. [${sevOf(f).toUpperCase()}] ${oneLine(f.title)} (${reportedAs(f)})`,
+          "",
+          `- **Location:** \`${whereOf(f)}\``,
+          `- **Bypassed by:** ${OVERRIDDEN_BY[f.overriddenBy] || f.overriddenBy}: ${oneLine(f.override)}`,
+          `- **Team rule bypassed:** ${oneLine(f.teamRule)}`,
+          "",
+          f.description,
+          ""
+        );
+      });
+    } else if (canHide && b.overriddenChecked) {
+      out.push("### Hidden or downgraded by overrides (0)", "", "Claude found no issues that the personal rules or instructions hid or downgraded in this review.", "");
+    }
+    if (b.gateAffected.length) {
+      out.push(
+        `### Not blocking deployment because of gate settings (${b.gateAffected.length})`,
+        "",
+        `These findings are listed above and would block deployment with the default gate (${core.DEFAULT_SETTINGS.blockingSeverities.join(", ")}).`,
+        "",
+        ...b.gateAffected.map((f) => `- [${sevOf(f).toUpperCase()}] ${oneLine(f.title)} (\`${whereOf(f)}\`)`),
+        ""
+      );
+    }
+    if (b.dismissed.length) {
+      out.push(
+        `### Dismissed by developer (${b.dismissed.length}${b.blockingDismissed.length ? `, ${b.blockingDismissed.length} of them blocking deployment` : ""})`,
+        "",
+        "Dismissed findings no longer block deployment and are not reported again on re-review.",
+        "",
+        ...b.dismissed.map(
+          (f) =>
+            `- [${sevOf(f).toUpperCase()}]${wasBlocking(f) ? " ⛔ **was blocking deploy**" : ""} ${oneLine(f.title)} ` +
+            `(\`${whereOf(f)}\`): ${dismissedByText(f)}`
+        ),
+        ""
+      );
+    }
+  }
+
+  if (detailCount(b)) {
+    out.push(`## Override details (${detailCount(b)})`, "");
+    if (b.personal) {
+      out.push(
+        "### Personal rule overrides",
+        "",
+        `These rules from \`${path.basename(b.personal.file)}\` applied to this review only and take precedence over the team's rules.`,
+        "",
+        ...personalOverrideLines(b.personal).map((l) => `- ${oneLine(l)}`),
+        ""
+      );
+      if (b.personal.text) out.push("Personal rules as applied:", "", fenced(b.personal.text, "", "markdown"), "");
+    }
+    if (b.settings.length) out.push("### Deployment gate settings", "", ...b.settings.map((s) => `- ${s}`), "");
+    if (b.instructions) {
+      out.push("### One-off instructions", "", "Given for this review only; they take precedence over all rules.", "", fenced(b.instructions, "", "text"), "");
+    }
+  }
+  return out;
+}
+
+function bypassJson(state) {
+  const b = bypassInfo(state);
+  return {
+    count: bypassCount(state),
+    bypassedFindings: {
+      hiddenOrDowngradedByOverrides: b.overridden,
+      notBlockingBecauseOfGateSettings: b.gateAffected.map((f) => ({
+        severity: f.severity, title: f.title, file: f.file, line: f.line, category: f.category
+      })),
+      dismissed: b.dismissed.map((f) => ({
+        severity: f.severity, title: f.title, file: f.file, line: f.line, category: f.category,
+        wasBlocking: wasBlocking(f), dismissedBy: f.dismissedBy || null, dismissedAt: f.dismissedAt || null
+      }))
+    },
+    overrideDetails: {
+      personalRuleOverrides: b.personal || null,
+      gateSettings: b.settings,
+      oneOffInstructions: b.instructions || null
+    }
+  };
 }
 
 function timestampForFile(d) {
@@ -1360,6 +2939,31 @@ function pdfBrowserExecutable() {
   return candidates.find((c) => c && fs.existsSync(c));
 }
 
+/** Wait until a file exists and has stopped growing (or the deadline passes). */
+async function waitForFile(file, deadline) {
+  let lastSize = -1;
+  while (Date.now() < deadline) {
+    let size = -1;
+    try {
+      size = fs.statSync(file).size;
+    } catch {
+      /* not there yet */
+    }
+    if (size > 0 && size === lastSize) return;
+    lastSize = size;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+/** Delete a temp folder; a background browser process may still hold it for a moment, so retry quietly. */
+function removeWhenFree(dir, attempt = 0) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    if (attempt < 10) setTimeout(() => removeWhenFree(dir, attempt + 1), 3000);
+  }
+}
+
 async function writePdfReport(state, outPath) {
   const browser = pdfBrowserExecutable();
   if (!browser) throw new Error("PDF_BROWSER_NOT_FOUND");
@@ -1382,10 +2986,11 @@ async function writePdfReport(state, outPath) {
     vscode.Uri.file(htmlPath).toString()
   ];
 
+  const deadline = Date.now() + 60000;
   try {
+    let stderr = "";
     await new Promise((resolve, reject) => {
       const child = spawn(browser, args, { windowsHide: true });
-      let stderr = "";
       child.stderr.on("data", (d) => (stderr += d));
       const timer = setTimeout(() => {
         child.kill();
@@ -1397,22 +3002,29 @@ async function writePdfReport(state, outPath) {
       });
       child.on("close", () => {
         clearTimeout(timer);
-        if (fs.existsSync(tmpPdf) && fs.statSync(tmpPdf).size > 0) resolve();
-        else reject(new Error(`The browser did not produce a PDF. ${stderr.trim().slice(0, 300)}`));
+        resolve();
       });
     });
+    // msedge.exe (and sometimes chrome.exe) exits at once and hands the printing to a background
+    // browser process, so the PDF can appear a few seconds after the launcher has exited.
+    await waitForFile(tmpPdf, deadline);
+    if (!fs.existsSync(tmpPdf) || fs.statSync(tmpPdf).size === 0) {
+      throw new Error(`The browser did not produce a PDF within 60 seconds. ${stderr.trim().slice(0, 300)}`);
+    }
     fs.copyFileSync(tmpPdf, outPath);
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    removeWhenFree(work);
   }
 }
 
-function renderJsonReport({ review, files, root, instructions, deployPaths, reviewedAt, model, effort, dismissed, rulesUsed }) {
+function renderJsonReport(state) {
+  const { review, files, root, instructions, deployPaths, reviewedAt, model, effort, dismissed, rulesUsed } = state;
   const rel = (p) => path.relative(root, p).split(path.sep).join("/");
   return JSON.stringify(
     {
       component: componentLabel(deployPaths),
       reviewedAt: reviewedAt.toISOString(),
+      reviewedBy: state.reviewedBy || null,
       model,
       effort,
       rules: rulesUsed || "",
@@ -1421,7 +3033,8 @@ function renderJsonReport({ review, files, root, instructions, deployPaths, revi
       deployRecommendation: review.deployRecommendation,
       counts: severityCounts(review.findings),
       findings: sortedFindings(review),
-      dismissedFindings: dismissed || []
+      dismissedFindings: dismissed || [],
+      overridesAndBypasses: bypassJson(state)
     },
     null,
     2
@@ -1442,7 +3055,9 @@ function fenced(code, file, langOverride) {
   return `${fence}${lang}\n${code}\n${fence}`;
 }
 
-function renderMarkdownReport({ review, files, root, instructions, deployPaths, reviewedAt, model, effort, dismissed = [], rulesUsed }) {
+function renderMarkdownReport(state) {
+  const { review, files, root, instructions, deployPaths, reviewedAt, model, effort, rulesUsed } = state;
+  const bypasses = bypassCount(state);
   const findings = sortedFindings(review);
   const counts = severityCounts(findings);
   const verdict = (VERDICTS[review.deployRecommendation] || ["Review complete"])[0];
@@ -1451,11 +3066,12 @@ function renderMarkdownReport({ review, files, root, instructions, deployPaths, 
   const out = [
     `# Claude Review Report: ${componentLabel(deployPaths)}`,
     "",
-    `- **Reviewed:** ${reviewedAt.toLocaleString()}`,
+    `- **Reviewed:** ${reviewedAt.toLocaleString()}${state.reviewedBy ? ` by ${state.reviewedBy}` : ""}`,
     `- **Model:** ${model} (effort: ${effort})`,
     `- **Rules:** ${rulesUsed || "Team rules only"}`,
     `- **Verdict:** ${verdict}`,
     `- **Deployment gate:** ${blockingFindings(review).length ? `BLOCKED (${describeCounts(blockingFindings(review))})` : "open"}`,
+    ...(bypasses ? [`- **⚠ This review was overridden:** ${bypassSummaryText(bypassInfo(state))} (see "Findings bypassed by overrides" below)`] : []),
     "",
     "| Critical | High | Medium | Low |",
     "|---|---|---|---|",
@@ -1491,16 +3107,7 @@ function renderMarkdownReport({ review, files, root, instructions, deployPaths, 
     } else if (f.suggestedCode) out.push(fenced(f.suggestedCode, f.file), "");
   });
 
-  if (dismissed.length) {
-    out.push(
-      `## Dismissed by developer (${dismissed.length})`,
-      "",
-      ...dismissed.map(
-        (f) => `- [${f.severity.toUpperCase()}] ${oneLine(f.title)} (\`${f.file}${f.line > 0 ? `:${f.line}` : ""}\`)`
-      ),
-      ""
-    );
-  }
+  out.push(...bypassMarkdown(state));
 
   out.push(
     "## Reviewed files",
@@ -1515,6 +3122,15 @@ function renderMarkdownReport({ review, files, root, instructions, deployPaths, 
   return out.join("\n");
 }
 
+function diffRowsHtml(lines) {
+  const sign = { del: "−", add: "+", ctx: "" };
+  return lines
+    .map(
+      (l) => `<div class="ln ${l.type}"><span class="no">${l.oldNo || ""}</span><span class="sign">${sign[l.type]}</span><span class="code">${esc(l.text) || " "}</span></div>`
+    )
+    .join("");
+}
+
 /** The code change for a finding: a red/green line diff, or the plain snippet when there's no exact fix. */
 function renderDiffHtml(root, f, forExport) {
   if (f.applied && !forExport) {
@@ -1522,17 +3138,30 @@ function renderDiffHtml(root, f, forExport) {
   }
   const diff = fixDiff(root, f);
   if (!diff) return f.suggestedCode ? `<pre><code>${esc(f.suggestedCode)}</code></pre>` : "";
-  const sign = { del: "−", add: "+", ctx: "" };
-  const rows = diff.lines
-    .map(
-      (l) => `<div class="ln ${l.type}"><span class="no">${l.oldNo || ""}</span><span class="sign">${sign[l.type]}</span><span class="code">${esc(l.text) || " "}</span></div>`
-    )
-    .join("");
+  const rows = diffRowsHtml(diff.lines);
   return `<div class="changes-label">Changes</div>
         <div class="legend"><span style="color:#d1242f">− red</span> = remove from the code · <span style="color:#1a7f37">+ green</span> = add to the code</div>
         ${diff.stale ? `<div class="stale">⚠ This code has changed since the review. The change is shown as proposed; re-review for an up-to-date fix.</div>` : ""}
         <div class="diff">${rows}</div>
         ${forExport || diff.stale ? "" : `<button class="showdiff" data-id="${f.id}">⇄ Show changes in editor</button>`}`;
+}
+
+/** When the review ran, and whether the code has changed since (e.g. a saved review shown again). */
+function reviewInfoHtml(state) {
+  const when = new Date(state.reviewedAt).toLocaleString();
+  let changed = [];
+  try {
+    changed = changedSinceReview(state.root, state.snapshot);
+  } catch {
+    /* files removed */
+  }
+  const line = `<div class="reviewed-at"><span>${state.restored ? "🕘 Saved review from" : "Reviewed"} ${esc(when)}${state.reviewedBy ? ` by ${esc(state.reviewedBy)}` : ""} with ${esc(state.model || "")}${state.effort ? ` (effort: ${esc(state.effort)})` : ""}</span>
+    <span id="reviewModelChip">${reviewModelChipHtml()}</span></div>
+    <div id="deployResult">${renderDeployFailureHtml(state.lastDeployFailure)}</div>`;
+  if (!changed.length) return line;
+  const applied = state.review.findings.some((f) => f.applied) ? " (including fixes applied from this panel)" : "";
+  return `${line}<div class="changed-note">⚠ ${esc(changed.map((c) => c.name).join(", "))} changed since this review${applied}. ` +
+    `Findings and line numbers may be out of date: click <b>↻ Re-review</b> for an up-to-date review.</div>`;
 }
 
 function esc(s) {
@@ -1572,6 +3201,10 @@ function renderHtml(webview, state, { forExport = false, view } = {}) {
         <span class="num">${i + 1}.</span>
         <span class="title">${esc(f.title)}</span>
         <span class="cat">${esc(f.category.replace(/_/g, " "))}</span>
+        ${forExport ? "" : (() => {
+          const n = userMessageCount(state, String(f.id));
+          return `<button class="chat" data-id="${f.id}" title="Chat with Claude about this finding: ask questions, or ask for a different change">💬<span class="n">${n || ""}</span></button>`;
+        })()}
         ${forExport ? "" : `<button class="dismiss" data-id="${f.id}" title="Not useful: remove from this review and from re-reviews">✕ Dismiss</button>`}
       </summary>
       <div class="body">
@@ -1596,17 +3229,11 @@ function renderHtml(webview, state, { forExport = false, view } = {}) {
     Fix them and Re-review, or dismiss findings that don't apply.</div>`
     : "";
 
-  const dismissedSection = dismissed.length
-    ? `<details class="dismissed"${forExport ? " open" : ""}>
-    <summary>Dismissed by developer (${dismissed.length}). Not shown and not reported again on re-review</summary>
-    <ul>${dismissed
-      .map(
-        (f) => `<li><span class="sev ${f.severity}">${f.severity}</span> ${esc(f.title)}
-        <span class="where">${esc(f.file)}${f.line > 0 ? `:${f.line}` : ""}</span>
-        ${forExport ? "" : `<button class="restore" data-id="${f.id}">↺ Restore</button>`}</li>`
-      )
-      .join("")}</ul>
-  </details>`
+  // Overrides & bypasses: a banner at the top, details after the findings.
+  const bypassSection = bypassedFindingsHtml(state, forExport) + overrideDetailsHtml(state, forExport);
+  const bypassBanner = bypassCount(state)
+    ? `<div class="bypass-banner">⚠ <b>This review was overridden</b>: ${esc(bypassSummaryText(bypassInfo(state)))}.
+          <a href="#bypasses" class="bypass-link">See details</a></div>`
     : "";
 
   const head = forExport
@@ -1616,25 +3243,175 @@ function renderHtml(webview, state, { forExport = false, view } = {}) {
 
   const actions = forExport
     ? ""
-    : `<div class="actions">
-    <button class="primary" id="deploy">🚀 Deploy</button>
+    : `${renderChatPane(state, view)}
+  <div class="actions">
+    <button class="primary" id="deploy"${state.deploying ? " disabled" : ""}>${state.deploying ? "⏳ Deploying…" : "🚀 Deploy"}</button>
     <button id="download">⬇ Download Report</button>
     <button id="rereview">↻ Re-review</button>
+    <button id="chatToggle" title="Chat with Claude about the review and have it make changes">💬 Chat</button>
     <button id="cancel">Cancel</button>
   </div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  const main = document.getElementById("main");
+  const chat = document.getElementById("chat");
+  const chatLog = document.getElementById("chatLog");
+  const chatCtx = document.getElementById("chatCtx");
+  const chatInput = document.getElementById("chatInput");
+  const chatSend = document.getElementById("chatSend");
+  let activeThread = chat.dataset.active;
+  let busy = !document.getElementById("chatBusy").hidden;
+
+  const threadEl = (key) => chatLog.querySelector('.thread[data-thread="' + key + '"]');
+  const toBottom = () => { chatLog.scrollTop = chatLog.scrollHeight; };
+  // Hovering the dropdown shows the selected finding's full title and file:line.
+  function ctxTooltip() {
+    const opt = chatCtx.selectedOptions[0];
+    chatCtx.title = (opt ? opt.dataset.tip + "\\n\\n" : "") + "Each finding, and the whole review, has its own conversation.";
+  }
+  ctxTooltip();
+  function showThread(key) {
+    if (!threadEl(key)) key = "all";
+    activeThread = String(key);
+    chatLog.querySelectorAll(".thread").forEach((t) => { t.hidden = t.dataset.thread !== activeThread; });
+    chatCtx.value = activeThread;
+    ctxTooltip();
+    toBottom();
+  }
+  function openChat(key) {
+    chat.hidden = false;
+    if (key !== undefined) showThread(key); else toBottom();
+    chatInput.focus();
+  }
+  function send() {
+    const text = chatInput.value.trim();
+    if (!text || busy) return;
+    vscode.postMessage({ type: "chat", thread: activeThread, text });
+    chatInput.value = "";
+  }
+  chatCtx.onchange = () => { showThread(chatCtx.value); chatInput.focus(); };
+  document.getElementById("chatToggle").onclick = () => (chat.hidden ? openChat() : (chat.hidden = true));
+  document.getElementById("chatClose").onclick = () => { chat.hidden = true; };
+
+  // Buttons that can be re-rendered later (model chips, deploy errors, file links): listen on the document.
+  document.addEventListener("click", (e) => {
+    const chip = e.target.closest("button.model-chip");
+    if (chip) return vscode.postMessage({ type: "changeModel", target: chip.dataset.target });
+    const loc = e.target.closest("a.loc");
+    if (loc) {
+      e.preventDefault();
+      return vscode.postMessage({ type: "open", file: loc.dataset.file, line: Number(loc.dataset.line) });
+    }
+    const show = e.target.closest("a.ctx-show");
+    if (show) {
+      e.preventDefault();
+      const d = document.querySelector('details.finding[data-id="' + show.dataset.id + '"]');
+      if (d) {
+        d.open = true;
+        d.scrollIntoView({ block: "start", behavior: "smooth" });
+        d.classList.remove("flash");
+        void d.offsetWidth; // restart the highlight animation
+        d.classList.add("flash");
+      }
+      return;
+    }
+    const bp = e.target.closest("a.bypass-link");
+    if (bp) {
+      e.preventDefault();
+      const sec = document.getElementById("bypasses") || document.getElementById("override-details");
+      if (sec) sec.scrollIntoView({ block: "start", behavior: "smooth" });
+      return;
+    }
+    const id = e.target.id;
+    if (id === "dfAsk") { openChat("all"); vscode.postMessage({ type: "deployAsk" }); }
+    else if (id === "dfDetails") vscode.postMessage({ type: "deployDetails" });
+    else if (id === "dfClose") { document.getElementById("deployResult").innerHTML = ""; vscode.postMessage({ type: "deployHide" }); }
+  });
+
+  // Resize: drag the top edge of the chat; double-click it (or ⤢) to maximize / restore.
+  const MIN_H = ${CHAT_MIN_HEIGHT}, MAX_H = ${CHAT_MAX_HEIGHT};
+  const resizer = document.getElementById("chatResizer");
+  const chatMax = document.getElementById("chatMax");
+  const share = () => chat.getBoundingClientRect().height / window.innerHeight;
+  let restoreTo = null;
+  // Largest size that still leaves the action buttons and a strip of findings visible.
+  const maxShare = () => {
+    const actions = document.querySelector(".actions");
+    const room = window.innerHeight - (actions ? actions.offsetHeight : 30) - 40;
+    return Math.max(MIN_H, Math.min(MAX_H, room / window.innerHeight));
+  };
+  let maxed = false;
+  function setShare(s, save) {
+    s = Math.min(maxShare(), Math.max(MIN_H, s));
+    chat.style.height = (s * 100).toFixed(1) + "vh";
+    maxed = s >= maxShare() - 0.01;
+    chatMax.textContent = maxed ? "⤡" : "⤢";
+    chatMax.title = maxed ? "Restore chat size" : "Maximize chat";
+    if (save) vscode.postMessage({ type: "chatResize", height: s });
+  }
+  function toggleMax() {
+    if (maxed) setShare(restoreTo || ${CHAT_DEFAULT_HEIGHT}, true);
+    else { restoreTo = share(); setShare(MAX_H, true); }
+  }
+  chatMax.onclick = toggleMax;
+  resizer.addEventListener("dblclick", toggleMax);
+  resizer.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = chat.getBoundingClientRect().height;
+    document.body.classList.add("resizing");
+    // Listen on the whole window so the drag keeps working when the mouse moves off the bar.
+    const move = (ev) => {
+      ev.preventDefault();
+      setShare((startH + startY - ev.clientY) / window.innerHeight, false);
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move, true);
+      window.removeEventListener("mouseup", up, true);
+      window.removeEventListener("blur", up);
+      document.body.classList.remove("resizing");
+      setShare(share(), true);
+    };
+    window.addEventListener("mousemove", move, true);
+    window.addEventListener("mouseup", up, true);
+    window.addEventListener("blur", up);
+  });
+  setShare(parseFloat(chat.style.height) / 100 || ${CHAT_DEFAULT_HEIGHT}, false);
+  // Keep the chat inside the panel when the panel itself gets smaller.
+  window.addEventListener("resize", () => { if (!chat.hidden) setShare(share(), false); });
+  document.getElementById("chatStop").onclick = () => vscode.postMessage({ type: "chatStop" });
+  document.getElementById("autoApply").onchange = (e) => vscode.postMessage({ type: "chatAutoApply", value: e.target.checked });
+  chatSend.onclick = send;
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  document.querySelectorAll("button.chat").forEach((b) => b.addEventListener("click", (e) => {
+    e.preventDefault();      // a button inside <summary> would otherwise toggle the finding
+    e.stopPropagation();
+    openChat(b.dataset.id);
+  }));
+  // Buttons inside chat messages are added after load, so listen on the log.
+  chatLog.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b || b.disabled) return;
+    let type;
+    if (b.classList.contains("applyEdit")) type = "applyEdit";
+    else if (b.classList.contains("showEdit")) type = "showEdit";
+    else if (b.classList.contains("applyAll")) type = "applyAll";
+    else return;
+    if (type !== "showEdit") b.disabled = true;
+    vscode.postMessage({ type, id: Number(type === "applyAll" ? b.dataset.msg : b.dataset.edit) });
+  });
+  if (!chat.hidden) toBottom();
   document.getElementById("deploy").onclick = () => vscode.postMessage({ type: "deploy" });
   document.getElementById("download").onclick = () => vscode.postMessage({ type: "download" });
   document.getElementById("rereview").onclick = () => vscode.postMessage({ type: "rereview" });
   document.getElementById("cancel").onclick = () => vscode.postMessage({ type: "cancel" });
-  document.querySelectorAll("a.loc").forEach((a) => a.addEventListener("click", (e) => {
-    e.preventDefault();
-    vscode.postMessage({ type: "open", file: a.dataset.file, line: Number(a.dataset.line) });
-  }));
   const viewState = () => ({
-    scrollY: window.scrollY,
-    openIds: [...document.querySelectorAll("details.finding[open]")].map((d) => Number(d.dataset.id))
+    scrollY: main.scrollTop,
+    openIds: [...document.querySelectorAll("details.finding[open]")].map((d) => Number(d.dataset.id)),
+    chat: { open: !chat.hidden, thread: activeThread, draft: chatInput.value }
   });
   document.querySelectorAll("button.dismiss, button.restore").forEach((b) => b.addEventListener("click", (e) => {
     e.preventDefault();      // a button inside <summary> would otherwise toggle the finding
@@ -1645,20 +3422,52 @@ function renderHtml(webview, state, { forExport = false, view } = {}) {
     vscode.postMessage({ type: "showdiff", id: Number(b.dataset.id) })
   ));
   window.addEventListener("message", (e) => {
-    if (!e.data || e.data.type !== "applied") return;
-    const b = document.querySelector('button.showdiff[data-id="' + Number(e.data.id) + '"]');
-    if (!b) return;
-    const note = document.createElement("div");
-    note.className = "applied";
-    note.textContent = "✓ Fix applied to the code. Re-review to confirm and clear this finding.";
-    b.replaceWith(note);
+    const m = e.data;
+    if (!m) return;
+    if (m.type === "chatMessage") {
+      const t = threadEl(m.thread);
+      if (!t) return;
+      const hint = t.querySelector(".hint");
+      if (hint) hint.remove();
+      t.insertAdjacentHTML("beforeend", m.html);
+      const badge = document.querySelector('button.chat[data-id="' + m.thread + '"] .n');
+      if (badge) badge.textContent = m.count || "";
+      if (m.thread === activeThread) toBottom();
+    } else if (m.type === "chatMessageUpdate") {
+      const el = chatLog.querySelector('.msg[data-msg="' + Number(m.id) + '"]');
+      if (el) el.outerHTML = m.html;
+    } else if (m.type === "deploying") {
+      const b = document.getElementById("deploy");
+      b.disabled = m.busy;
+      b.textContent = m.busy ? "⏳ Deploying…" : "🚀 Deploy";
+    } else if (m.type === "deployResult") {
+      document.getElementById("deployResult").innerHTML = m.html;
+      if (m.html) main.scrollTop = 0;
+    } else if (m.type === "openChat") {
+      openChat(m.thread);
+    } else if (m.type === "models") {
+      document.getElementById("reviewModelChip").innerHTML = m.review;
+      document.getElementById("chatModelChip").innerHTML = m.chat;
+    } else if (m.type === "chatBusy") {
+      busy = m.busy;
+      document.getElementById("chatBusy").hidden = !busy;
+      chatSend.disabled = busy;
+      if (busy) toBottom();
+    } else if (m.type === "applied") {
+      const b = document.querySelector('button.showdiff[data-id="' + Number(m.id) + '"]');
+      if (!b) return;
+      const note = document.createElement("div");
+      note.className = "applied";
+      note.textContent = "✓ Fix applied to the code. Re-review to confirm and clear this finding.";
+      b.replaceWith(note);
+    }
   });
-  ${view && view.scrollY ? `window.scrollTo(0, ${Number(view.scrollY) || 0});` : ""}
+  ${view && view.scrollY ? `main.scrollTop = ${Number(view.scrollY) || 0};` : ""}
 </script>`;
 
   const exportHeader = forExport
     ? `<h1>Claude Review Report: ${esc(componentLabel(deployPaths))}</h1>
-  <p class="meta">Reviewed ${esc(reviewedAt.toLocaleString())} · ${esc(model)} (effort: ${esc(effort)})</p>`
+  <p class="meta">Reviewed ${esc(reviewedAt.toLocaleString())}${state.reviewedBy ? ` by ${esc(state.reviewedBy)}` : ""} · ${esc(model)} (effort: ${esc(effort)})</p>`
     : "";
 
   return `<!DOCTYPE html>
@@ -1705,14 +3514,103 @@ ${head}
   button.dismiss { padding: 2px 8px; font-size: .8em; background: transparent; color: var(--vscode-descriptionForeground, #57606a); border: 1px solid var(--vscode-panel-border, #d0d7de); }
   button.dismiss:hover { color: var(--vscode-errorForeground, #d1242f); border-color: currentColor; }
   button.restore { padding: 1px 8px; font-size: .8em; margin-left: 6px; }
-  .dismissed { margin-top: 12px; opacity: .8; font-size: .9em; }
-  .dismissed li { margin: 4px 0; }
+  .bypass-banner { padding: 8px 14px; border-radius: 6px; margin-bottom: 12px; border: 1px solid #d29922; background: rgba(210,153,34,.14); }
+  .bypass-banner a { color: var(--vscode-textLink-foreground, #0969da); margin-left: 4px; }
+  .bypass { margin-top: 16px; padding: 4px 14px 10px; border-radius: 6px; border: 1px solid #d29922; border-left-width: 4px; background: rgba(210,153,34,.06); }
+  .bypass h3 { margin: 8px 0 4px; }
+  .bypass h4 { margin: 12px 0 2px; }
+  .bp-note { font-size: .88em; opacity: .8; margin: 2px 0 6px; }
+  .bp-list { margin: 4px 0; padding-left: 20px; font-size: .92em; }
+  .bp-list li { margin: 6px 0; }
+  .bp-tag { font-size: .75em; font-weight: 700; padding: 1px 6px; border-radius: 4px; border: 1px solid #d1242f; color: #d1242f; margin-right: 4px; }
+  .bp-who { font-size: .85em; opacity: .75; }
+  .bypass.details { border-color: var(--vscode-panel-border, #d0d7de); border-left-color: #d29922; background: transparent; }
+  .bp-finding { border: 1px solid var(--vscode-panel-border, #d0d7de); border-radius: 6px; margin: 8px 0; padding: 8px 12px; background: var(--vscode-editor-background, #fff); }
+  .bp-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+  .bp-finding p { margin: 6px 0; }
+  .bp-why { border-collapse: collapse; font-size: .9em; width: 100%; }
+  .bp-why th { width: 1%; text-align: left; white-space: nowrap; vertical-align: top; padding: 2px 10px 2px 0; opacity: .8; font-weight: 600; }
+  .bp-why td { padding: 2px 0; }
+  .sev.unknown { background: #57606a; }
   .where { opacity: .7; font-size: .85em; font-family: var(--vscode-editor-font-family, Consolas, monospace); }
+  /* Panel layout: findings scroll on top, the chat (when open) and the actions stay at the bottom. */
+  html:has(body.app) { height: 100%; }
+  body.app { height: 100vh; margin: 0; padding: 0; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; }
+  /* flex-basis 0: the findings take only the space left over, so they never squeeze the chat to its minimum. */
+  body.app #main { flex: 1 1 0; box-sizing: border-box; min-height: 40px; overflow-y: auto; padding: 12px 20px; }
+  /* Compact footer, so the chat can use as much of the panel as possible. */
+  body.app .actions { position: static; flex: none; margin: 0; padding: 6px 16px; gap: 6px; flex-wrap: wrap; }
+  body.app .actions button { padding: 4px 12px; font-size: .92em; line-height: 1.5; }
+  [hidden] { display: none !important; }
+  button.chat { padding: 2px 8px; font-size: .8em; background: transparent; color: var(--vscode-descriptionForeground, #57606a); border: 1px solid var(--vscode-panel-border, #d0d7de); }
+  button.chat:hover { color: var(--vscode-textLink-foreground); border-color: currentColor; }
+  button.chat .n:not(:empty) { margin-left: 3px; font-weight: 700; }
+  button:disabled { opacity: .5; cursor: default; }
+  #chat { flex: none; height: 60vh; min-height: 160px; max-height: calc(100vh - 70px); overflow: hidden; display: flex; flex-direction: column; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
+  #chatResizer { flex: none; height: 10px; cursor: ns-resize; display: flex; align-items: center; justify-content: center; border-top: 2px solid var(--vscode-focusBorder, #0969da); background: var(--vscode-editorWidget-background, rgba(127,127,127,.08)); user-select: none; }
+  #chatResizer .grip { width: 48px; height: 4px; border-radius: 2px; background: var(--vscode-descriptionForeground, #57606a); opacity: .6; pointer-events: none; }
+  #chatResizer:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,.18)); }
+  #chatResizer:hover .grip, body.resizing #chatResizer .grip { opacity: 1; background: var(--vscode-focusBorder, #0969da); }
+  body.resizing, body.resizing * { cursor: ns-resize !important; user-select: none !important; }
+  .reviewed-at { font-size: .85em; margin-bottom: 6px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+  .reviewed-at > span:first-child { opacity: .7; }
+  button.model-chip { padding: 1px 8px; font-size: .9em; border-radius: 10px; background: transparent; color: var(--vscode-textLink-foreground, #0969da); border: 1px solid var(--vscode-panel-border, #d0d7de); font-family: inherit; }
+  button.model-chip:hover { border-color: currentColor; }
+  .chat-head button.chat-model { font-size: .8em; font-family: var(--vscode-editor-font-family, Consolas, monospace); white-space: nowrap; }
+  .deploy-failed { padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; border: 1px solid var(--vscode-errorForeground, #d1242f); background: rgba(248,81,73,.10); }
+  .deploy-failed .df-title { font-weight: 700; color: var(--vscode-errorForeground, #d1242f); }
+  .deploy-failed .df-hint { font-size: .9em; margin-top: 4px; white-space: pre-wrap; }
+  .deploy-failed ul { margin: 6px 0; padding-left: 20px; font-size: .9em; }
+  .deploy-failed li { margin: 2px 0; word-break: break-word; }
+  .df-actions { display: flex; gap: 6px; margin-top: 6px; }
+  .df-actions button { padding: 3px 10px; font-size: .9em; }
+  .changed-note { padding: 6px 12px; border-radius: 6px; margin-bottom: 10px; font-size: .9em; border: 1px solid var(--vscode-editorWarning-foreground, #9a6700); background: rgba(210,153,34,.12); }
+  .chat-model { flex: none; font-size: .8em; opacity: .7; white-space: nowrap; font-family: var(--vscode-editor-font-family, Consolas, monospace); }
+  .chat-head button.icon { padding: 2px 6px; background: transparent; color: var(--vscode-foreground); }
+  /* One header line: "Chat about [dropdown] model ⤢ ✕". The dropdown gets the free space; the model chip shrinks first. */
+  .chat-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 12px; border-bottom: 1px solid var(--vscode-panel-border, #d0d7de); }
+  .chat-title { flex: none; font-weight: 600; font-size: .9em; white-space: nowrap; }
+  #chatCtx { flex: 1 1 0; min-width: 90px; height: 24px; padding: 1px 4px; font-size: .85em; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border, var(--vscode-panel-border, #d0d7de)); border-radius: 3px; text-overflow: ellipsis; }
+  .chat-head #chatModelChip { flex: none; }
+  .chat-head #chatModelChip button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .chat-head button.icon { flex: none; }
+  details.finding.flash { animation: flash 1.6s ease-out; }
+  @keyframes flash { 0%, 30% { box-shadow: 0 0 0 2px var(--vscode-focusBorder, #0969da); } 100% { box-shadow: 0 0 0 2px transparent; } }
+  .chat-input-row { display: flex; gap: 6px; align-items: flex-end; }
+  .chat-input-row #chatInput { flex: 1; }
+  button.send { flex: none; width: 34px; height: 34px; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--vscode-button-background, #0969da); color: var(--vscode-button-foreground, #fff); }
+  button.send:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, #0858b9); }
+  #chatClose { padding: 2px 8px; background: transparent; color: var(--vscode-foreground); }
+  .chat-log { flex: 1 1 auto; overflow-y: auto; padding: 8px 20px; }
+  .chat-log .hint { opacity: .7; font-style: italic; padding: 8px 0; }
+  .msg { margin: 8px 0; padding: 8px 10px; border-radius: 6px; }
+  .msg .who { font-size: .8em; font-weight: 700; opacity: .7; margin-bottom: 2px; }
+  .msg.user { background: var(--vscode-input-background, rgba(127,127,127,.1)); margin-left: 15%; }
+  .msg.claude { border: 1px solid var(--vscode-panel-border, #d0d7de); margin-right: 5%; }
+  .msg.error { color: var(--vscode-errorForeground, #d1242f); border: 1px dashed currentColor; }
+  .msg .text.plain { white-space: pre-wrap; word-break: break-word; }
+  .msg .text code { font-family: var(--vscode-editor-font-family, Consolas, monospace); background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.15)); padding: 0 3px; border-radius: 3px; }
+  .msg .text pre code { background: none; padding: 0; }
+  .edit { margin-top: 8px; }
+  .edit-head { font-size: .9em; margin-bottom: 4px; }
+  .edit-head code { font-family: var(--vscode-editor-font-family, Consolas, monospace); opacity: .85; }
+  .edit-head .for { font-size: .85em; opacity: .75; }
+  .edit-actions { margin-top: 6px; display: flex; gap: 6px; align-items: center; }
+  .edit-actions .applied { margin: 0; }
+  button.applyAll { margin-top: 8px; }
+  .chat-busy { flex: none; padding: 4px 20px; font-size: .9em; opacity: .85; display: flex; align-items: center; gap: 8px; }
+  .chat-busy button { padding: 1px 8px; font-size: .9em; }
+  .spinner { width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .chat-form { flex: none; padding: 6px 20px 8px; border-top: 1px solid var(--vscode-panel-border, #d0d7de); }
+  #chatInput { width: 100%; box-sizing: border-box; resize: none; font-family: inherit; font-size: inherit; padding: 6px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, #d0d7de)); border-radius: 3px; }
+  #chatInput:focus { outline: 1px solid var(--vscode-focusBorder); }
+  .chat-form-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; font-size: .9em; }
   @page { size: A4; margin: 14mm 12mm; }
   @media print {
     body { max-width: none; padding: 0; font-size: 11pt; }
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    .finding, .dismissed li { break-inside: avoid; }
+    .finding, .bp-list li, .bp-finding { break-inside: avoid; }
     h1, h3 { break-after: avoid; }
     pre { white-space: pre-wrap; word-break: break-word; overflow: visible; }
     .diff { overflow: visible; }
@@ -1721,20 +3619,24 @@ ${head}
     summary::-webkit-details-marker { display: none; }
   }
 </style></head>
-<body>
+<body${forExport ? "" : ` class="app"`}>
+  ${forExport ? "" : `<div id="main">`}
   ${exportHeader}
+  ${forExport ? "" : reviewInfoHtml(state)}
   <div class="verdict ${verdict[1]}">${verdict[0]}</div>
   ${gateBanner}
+  ${bypassBanner}
   <div class="counts">
     <span>🔴 Critical: <b>${counts.critical}</b></span><span>🟠 High: <b>${counts.high}</b></span>
     <span>🟡 Medium: <b>${counts.medium}</b></span><span>⚪ Low: <b>${counts.low}</b></span>
   </div>
   <h3>Required optimizations (${findings.length})</h3>
   ${items || (dismissed.length ? "<p>No remaining findings.</p>" : "<p>No issues found. 🎉</p>")}
-  ${dismissedSection}
+  ${bypassSection}
   <details class="meta"${forExport ? " open" : ""}><summary>Reviewed files, rules &amp; instructions</summary>
     <p>${fileList}</p><p><b>Rules:</b> ${esc(state.rulesUsed || "Team rules only")}</p><p><b>Instructions:</b> ${esc(instructions || "(none)")}</p>
   </details>
+  ${forExport ? "" : `</div>`}
   ${actions}
 </body></html>`;
 }
