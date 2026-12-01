@@ -1,6 +1,15 @@
-# Claude Review & Deploy
+# Salesforce Review & Deploy for Claude Code
 
 Reviews a Salesforce component with Claude **before** you deploy it. Click the button, and Claude lists the required optimizations. Then you choose whether to deploy.
+
+> This is a community extension built on [Claude Code](https://claude.com/claude-code). It is not made or endorsed by Anthropic or Salesforce.
+
+## Requirements
+
+- **Claude Code**, installed and signed in. Reviews run through the Claude Code CLI and count against your Claude plan. No API key is needed. Install it from [claude.com/claude-code](https://claude.com/claude-code), then run `claude` once in a terminal to sign in.
+- **Salesforce CLI** (`sf`), for deploying. See [developer.salesforce.com/tools/salesforcecli](https://developer.salesforce.com/tools/salesforcecli).
+- A **Salesforce DX project** (a folder with `sfdx-project.json`) open in VS Code 1.90 or later.
+- Optional: Microsoft Edge or Google Chrome, to download review reports as PDF.
 
 ## How it works
 
@@ -166,14 +175,14 @@ Apex classes and triggers, LWC, Aura and Visualforce can only be deployed once C
 |---|---|
 | **sf CLI** (`sf project deploy start` / `validate`, with the sf CLI gate installed) | The gate runs the Claude review before sf deploys, printing *"Claude is reviewing AccountService…"*. If the review finds critical, high or medium issues, the deploy stops and lists them. If the review passes, the deploy continues. With `--source-dir`, `--metadata` or `--manifest`, only the components in the deploy are checked. A whole-project deploy checks every component. |
 | **Deploy-on-save** | When you save, the component is held back from the automatic deploy, and Claude reviews it. If the review passes, the extension deploys it (**SFDX: Deploy This Source to Org**). If it fails, you get a *"Deploy-on-save blocked"* message with **Show Findings**. |
-| **SFDX: Deploy This Source to Org** (right-click) | The Salesforce Extensions give this extension no way to run code before their deploy, so the review can't run here automatically. Instead, a component you edit is held back (via `.forceignore`) until it's reviewed. It gets a **⚠ badge** in the Explorer, a **Review required before deploy** status bar item, and a **⛔ Deploy Blocked: Show Why → Review now** item in the right-click menu. |
+| **SFDX: Deploy This Source to Org** (right-click) | The Salesforce Extensions give this extension no way to run code before their deploy, so the review can't run here automatically. Instead, every component without an up-to-date review is held back (via `.forceignore`) until it's reviewed: code that was never reviewed, code you edited, and code that changed outside VS Code (a `git pull`, another editor, a script). This is checked when the project opens and whenever source files change on disk. It gets a **⚠ badge** in the Explorer, a **Review required before deploy** status bar item, and a **⛔ Deploy Blocked: Show Why → Review now** item in the right-click menu. |
 | **Deploy** in the review panel | If you've edited the code (or applied a fix) since the review, Claude reviews it again before deploying. |
 
 - Only edits matter. Line-ending differences, for example from a git checkout on another OS, don't count as a change.
 - Findings you dismissed are remembered for that component, so automatic re-reviews don't report them again.
 - If the review can't run, for example because Claude Code isn't signed in, the sf CLI gate blocks the deploy rather than letting unreviewed code through.
 - The sf CLI gate reviews at most `maxAutoReviewComponents` components (10 by default) per deploy. A deploy that needs more reviews is blocked, with a list of the components.
-- **Starting to use this on an existing project:** run **Review & Deploy: Mark Current Code as Reviewed** once. Every component is then recorded as reviewed in its current state, and is only reviewed again when it changes. Otherwise, the first whole-project deploy would need to review everything.
+- **Starting to use this on an existing project:** every component that was never reviewed is held back, and a notification says how many. If that code is already trusted, run **Review & Deploy: Mark Current Code as Reviewed** once (the notification has a button for it). Every component is then recorded as reviewed in its current state, and is only reviewed again when it changes.
 - To turn this off and only block components with known findings, set `reviewDeploy.requireReview` to `false`.
 
 How it works:
@@ -185,14 +194,24 @@ How it works:
 - While a component is blocked, it is also skipped by retrieves, because they read `.forceignore` too.
 - **Review & Deploy: Show Deployment-Blocking Findings** lists everything that is blocked. You can jump to a finding or start a re-review from there.
 
+## Overrides & bypasses in the report
+
+Anyone reading a review, in the panel or in a downloaded report, can see whether it was weakened and by whom. When anything was overridden, a **⚠ This review was overridden** banner appears at the top, followed by two sections after the findings:
+
+- **Findings bypassed by overrides**: the review findings affected.
+  - **Hidden or downgraded by overrides:** issues the team's rules would have reported (or reported higher), but which this review left out or lowered because of a personal rule or one-off instructions. Each one shows the override that applied and the team rule it bypassed.
+  - **Not blocking deployment because of gate settings:** findings that would block deployment with the default `blockingSeverities`.
+  - **Dismissed by developer:** who dismissed each finding, when, and whether it was blocking deployment.
+- **Override details**: the overrides themselves: personal rules (sections replaced or removed, added rules, severity rules, and the file as applied), gate settings below the defaults, and one-off instructions.
+
+The report header also says who ran the review (your git `user.name` and `user.email`, or your OS account name).
+
 ## Setup
 
 **No API key is needed.** The review runs through the Claude Code CLI (`claude -p`) and uses your existing Claude Code sign-in. Usage counts against your Claude plan. Each developer needs Claude Code installed and signed in: run `claude` once in a terminal to sign in.
 
-The extension has no npm dependencies, so there is nothing to install.
-
-- **Run in development:** in the Salesforce project, open *Run and Debug*, choose **Run Claude Review & Deploy**, and press **F5**.
-- **Install permanently:** in `review-deploy-extension`, run `npx @vscode/vsce package --allow-missing-repository`, then use *Extensions → … → Install from VSIX*.
+- **Install:** search for *Salesforce Review & Deploy for Claude Code* in the VS Code Extensions view, or run `code --install-extension appsavio.claude-review-deploy`.
+- **Run from source:** clone this repository inside your Salesforce DX project, open the clone in VS Code and press **F5** (*Run Claude Review & Deploy*): the development window opens the folder that contains the clone. Or build a package with `npx @vscode/vsce package` and use *Extensions → … → Install from VSIX*. The extension has no npm dependencies.
 
 If the extension can't find `claude`, set `reviewDeploy.claudePath` to the full path, for example `C:\Users\<you>\.local\bin\claude.exe`.
 

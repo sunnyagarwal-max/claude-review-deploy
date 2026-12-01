@@ -3497,10 +3497,15 @@ ${head}
   .applied { margin-top: 6px; font-weight: 600; color: var(--vscode-testing-iconPassed, #1a7f37); }
   .gate { padding: 8px 14px; border-radius: 6px; margin-bottom: 12px; border: 1px solid #f85149; background: rgba(248,81,73,.10); }
   .finding { border: 1px solid var(--vscode-panel-border, #d0d7de); border-radius: 6px; margin: 8px 0; }
-  .finding summary { cursor: pointer; padding: 8px 10px; display: flex; gap: 8px; align-items: center; }
-  .finding .body { padding: 0 14px 10px; }
-  .title { flex: 1; font-weight: 600; }
+  .finding summary { cursor: pointer; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+  .finding summary > .sev, .finding summary > .num, .finding summary > button, .cat { flex: none; white-space: nowrap; }
+  .finding .body { padding: 0 14px 10px; min-width: 0; overflow-wrap: anywhere; }
+  .finding .body pre, .finding .body .diff { overflow-wrap: normal; }
+  .title { flex: 1 1 14em; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .finding summary > .cat { margin-left: auto; }
   .cat { opacity: .7; font-size: .85em; text-transform: capitalize; }
+  .bp-finding { overflow-wrap: anywhere; }
+  .finding, .bp-finding { min-width: 0; max-width: 100%; box-sizing: border-box; }
   .rule-note { font-size: .9em; opacity: .8; font-style: italic; }
   .sev { font-size: .75em; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; color: #fff; }
   .sev.critical { background: #b62324; } .sev.high { background: #d1242f; }
