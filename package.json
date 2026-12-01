@@ -1,10 +1,30 @@
 {
   "name": "claude-review-deploy",
-  "displayName": "Claude Review & Deploy",
-  "description": "Reviews a Salesforce component with Claude (plus your own rules/instructions) before deploying it, and lists the required optimizations.",
-  "version": "0.1.0",
-  "publisher": "local",
-  "private": true,
+  "displayName": "Salesforce Review & Deploy for Claude Code",
+  "description": "Reviews Salesforce Apex, LWC, Aura and Visualforce with Claude Code before you deploy, blocks deploys until findings are fixed, and reports any rule overrides.",
+  "version": "0.1.1",
+  "publisher": "appsavio",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sunnyagarwal-max/claude-review-deploy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sunnyagarwal-max/claude-review-deploy/issues"
+  },
+  "homepage": "https://github.com/sunnyagarwal-max/claude-review-deploy#readme",
+  "keywords": [
+    "salesforce",
+    "apex",
+    "lwc",
+    "code review",
+    "claude",
+    "claude code",
+    "deploy",
+    "sfdx",
+    "ai"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -261,5 +281,8 @@
       }
     }
   },
-  "dependencies": {}
+  "dependencies": {},
+  "vsce": {
+    "dependencies": false
+  }
 }
