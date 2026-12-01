@@ -21,7 +21,10 @@ Reviews a Salesforce component with Claude **before** you deploy it. Click the b
    - **⇄ Show changes in editor** opens VS Code's side-by-side diff: your current file on the left, the file with the fix applied on the right. Your file is not modified until you click **Apply Changes**, either in the notification that appears when the diff opens or as the ✓ icon in the diff editor's title bar (top right, shown as an icon only). That writes the fix into the file and saves it, closes the diff, and selects the changed lines. If the file has unsaved edits, you're asked to save first. The finding still counts toward the deploy gate until you **Re-review**.
    - The fix is matched against your file as it is now. If Claude cited the wrong line, the code is found where it really is. If you've changed that code since the review, the diff is marked as out of date and the editor button is hidden, so re-review.
    - When a fix can't be shown as a single change in that file (for example, it needs a new class), a code snippet is shown instead.
-6. Choose **Deploy** to run `sf project deploy start --source-dir …` in a terminal, **Re-review**, or **Cancel**. If critical, high or medium findings remain, deployment is blocked. See [Deploy gate](#deploy-gate).
+6. Choose **Deploy**, **Re-review**, or **Cancel**. If critical, high or medium findings remain, deployment is blocked. See [Deploy gate](#deploy-gate). **Deploy** runs `sf project deploy start --source-dir … --json` in the background, with progress and a Cancel button, and reads the result:
+   - On success you see what was deployed and to which org.
+   - On failure you get an error message saying what went wrong and what to do, and the panel lists the errors: component errors with a link to the file and line, failing tests, and code coverage warnings. **💬 Ask Claude to fix** sends them to the chat, where Claude proposes the changes. **Show details** opens the full `sf` output in the *Claude Review & Deploy* output channel.
+   - Common problems get a plain explanation and a button to fix them: no default org (**Set Target Org**), an org that isn't logged in or whose login expired (**Log In**), the `sf` CLI not installed, nothing deployed because the component is held back in `.forceignore`, and network errors.
 7. If a finding isn't useful, click **✕ Dismiss** on it. The finding is removed for this review session:
    - It disappears from the panel. It also no longer blocks deployment.
    - On **Re-review**, Claude is given the dismissed list and told not to report those findings again. If Claude reports one anyway (same file, category and title), it is filtered out.
@@ -34,6 +37,47 @@ Reviews a Salesforce component with Claude **before** you deploy it. Click the b
    - **JSON** (`.json`): the raw findings, for scripts or CI
 
    The default file name is `<component>-review-<yyyymmdd-hhmm>.pdf`, saved in the workspace root. In PDF and HTML reports, every finding is shown expanded. Each report includes the date, model, verdict, deploy-gate status and severity counts, then the list of findings with their fixes and sample code, the dismissed findings, the files reviewed, and your instructions for that run.
+
+## Choosing the Claude model
+
+You can change the model (and effort) used for reviews and for the chat. The choice is saved in this project's workspace settings (`.vscode/settings.json`).
+
+- **For reviews:** click **⚙ Next review: …** at the top of the results panel, or the ⚙ button in the extra-instructions prompt before a review. The new model is used from the next review; click **↻ Re-review** to review again with it.
+- **For the chat:** click the model name in the chat header. **Same as the project** goes back to using the review's model (or Claude Code's project setting).
+- **From anywhere:** run **Review & Deploy: Change Claude Model** from the Command Palette.
+- Each choice offers Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2, or any other model ID. You then pick an effort; Esc keeps the current one.
+
+## Showing a review again
+
+Every review is saved in this workspace (VS Code's per-workspace extension storage, not in your project files). You can open it again later, even after restarting VS Code, without running Claude again or using any tokens. The saved copy includes dismissed findings, applied fixes and the chat.
+
+- **🚀 Review & Deploy** on a component that has already been reviewed asks whether to **Show last review** or **Review again**. If the code has changed since that review, the choice says so and recommends reviewing again.
+- **Show Last Claude Review** (the history icon in the editor title bar, or right-click a reviewed file or folder) opens the last review directly. From the Command Palette, it lists every saved review in the workspace.
+- **Open last review of …** also appears in the **Deploy Blocked: Show Why** list.
+- If the review's panel is still open, it's brought to the front instead of opening a second copy.
+- The panel shows when the review ran. If the code has changed since (for example, after you applied fixes), a note warns that the findings may be out of date and suggests **↻ Re-review**. **Deploy** still reviews changed code before deploying it.
+- **↻ Re-review** always runs a new review. The latest review of each component is kept, up to the 50 most recent components.
+
+## Chatting about the review
+
+You can discuss the findings with Claude right in the results panel and have it change the code, without opening the component.
+
+- **💬 on a finding** opens the chat for that finding. Use it to ask why something is a problem, or to reject the suggested fix and ask for a different one, for example "Don't remove the debug, use `LoggingLevel.FINE` instead" or "Use a Map here, not a nested loop".
+- **💬 Chat** in the bottom bar opens the chat for the whole review, for example "Fix all the high findings" or "Explain the security findings". The drop-down at the top of the chat switches between the whole review and each finding. Each one keeps its own conversation, and the 💬 button on a finding shows how many messages you've sent about it.
+- When Claude proposes a change, it appears under its reply as a red/green diff:
+  - **✓ Apply** writes it into the file and saves it.
+  - **⇄ Show in editor** opens the side-by-side diff first, with the usual **Apply Changes** button.
+  - **✓ Apply all** applies every change in the reply.
+  - Applying a change made for a finding marks that finding as fixed. As with other fixes, **Re-review** to clear it before deploying.
+- **Apply changes automatically** (off by default) controls when Claude's changes reach your files. Off: each change is shown as a diff and nothing is written until you click **Apply**. On: every change in a reply is written and saved as soon as the reply arrives, and the diff is shown marked as applied. The setting is remembered.
+- To resize the chat, drag the bar with the grip at its top. Double-click the edge or click **⤢** to maximize it, and do it again to restore. The size is remembered for later reviews.
+- Claude sees the files as they are now, including changes you applied earlier in the chat, and follows the same rules as the review. It can only change the files that were reviewed. For a new file (a test class, say), it gives you the code in its reply instead.
+- Chats last as long as the results panel. A **Re-review** opens a new panel with new findings and empty chats.
+- The chat uses the project's Claude model and effort, shown in the chat header (hover to see where they come from). Each is taken from the first place that sets it:
+  1. `reviewDeploy.chatModel` / `reviewDeploy.chatEffort`, to give the chat its own model
+  2. `reviewDeploy.model` / `reviewDeploy.effort`, set in this workspace's or your user settings (the same model as the review)
+  3. Claude Code's settings for the project: `model` and `effortLevel` (or `modelSettings.<model>.effortLevel`) in `.claude/settings.local.json`, `.claude/settings.json`, then `~/.claude/settings.json`
+  4. the extension's defaults
 
 ## Standard rules and project rules
 
@@ -159,6 +203,8 @@ If the extension can't find `claude`, set `reviewDeploy.claudePath` to the full 
 | `claudePath` | `claude` | Path to the Claude Code CLI (found automatically in `~/.local/bin`) |
 | `model` | `claude-opus-5-5` | Claude model |
 | `effort` | `high` | Review depth (`low` … `max`) |
+| `chatModel` | *(empty)* | Model for chatting about a review. Empty uses the project's model (see [Chatting about the review](#chatting-about-the-review)) |
+| `chatEffort` | *(empty)* | Effort for the chat. Empty uses the project's effort |
 | `rulesFile` | `.review-deploy/rules.md` | Project rules, which override the standard rules |
 | `useStandardRules` | `true` | Apply the standard rules shipped with the extension underneath the project rules |
 | `overrideRulesFile` | `.review-deploy/rules.local.md` | Your personal overrides of the team rules (see [Overriding team rules](#overriding-team-rules)) |

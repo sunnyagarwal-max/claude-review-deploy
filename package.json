@@ -25,6 +25,18 @@
         "icon": "$(rocket)"
       },
       {
+        "command": "reviewDeploy.showLastReview",
+        "title": "Show Last Claude Review",
+        "category": "Review & Deploy",
+        "icon": "$(history)"
+      },
+      {
+        "command": "reviewDeploy.changeModel",
+        "title": "Change Claude Model",
+        "category": "Review & Deploy",
+        "icon": "$(settings-gear)"
+      },
+      {
         "command": "reviewDeploy.editRules",
         "title": "Edit Project Review Rules",
         "category": "Review & Deploy"
@@ -78,6 +90,11 @@
           "command": "reviewDeploy.reviewAndDeploy",
           "when": "resourcePath =~ /force-app/",
           "group": "navigation@0"
+        },
+        {
+          "command": "reviewDeploy.showLastReview",
+          "when": "resourcePath in reviewDeploy.reviewedPaths",
+          "group": "navigation@1"
         }
       ],
       "editor/title": [
@@ -85,6 +102,11 @@
           "command": "reviewDeploy.applyFix",
           "when": "isInDiffEditor && resourceScheme == review-fix",
           "group": "navigation@-1"
+        },
+        {
+          "command": "reviewDeploy.showLastReview",
+          "when": "resourcePath in reviewDeploy.reviewedPaths",
+          "group": "navigation"
         },
         {
           "command": "reviewDeploy.reviewAndDeploy",
@@ -102,6 +124,11 @@
           "command": "reviewDeploy.reviewAndDeploy",
           "when": "resourcePath =~ /force-app/",
           "group": "navigation@0"
+        },
+        {
+          "command": "reviewDeploy.showLastReview",
+          "when": "resourcePath in reviewDeploy.reviewedPaths",
+          "group": "navigation@1"
         }
       ],
       "commandPalette": [
@@ -139,6 +166,32 @@
           ],
           "default": "high",
           "description": "How deeply Claude reviews. Higher means more thorough but slower and costlier."
+        },
+        "reviewDeploy.chatModel": {
+          "type": "string",
+          "default": "",
+          "description": "Claude model for chatting about a review in the results panel. Empty uses the project's model: reviewDeploy.model if it's set for this workspace (or in your user settings), otherwise the model in Claude Code's settings for this project (.claude/settings.local.json, .claude/settings.json, then ~/.claude/settings.json), otherwise the review's default."
+        },
+        "reviewDeploy.chatEffort": {
+          "type": "string",
+          "enum": [
+            "",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "enumDescriptions": [
+            "Use the project's effort, found the same way as the chat model",
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          "default": "",
+          "description": "How deeply Claude thinks when you chat about a review. Empty uses the project's effort: reviewDeploy.effort if it's set, otherwise Claude Code's effort level for the chat model, otherwise the review's default."
         },
         "reviewDeploy.rulesFile": {
           "type": "string",
