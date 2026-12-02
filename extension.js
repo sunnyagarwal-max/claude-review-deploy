@@ -148,7 +148,8 @@ function workspaceRoot() {
 function reviewSettings() {
   const c = cfg();
   return {
-    claudePath: core.claudeExecutable(c.get("claudePath")),
+    // The raw setting: it's resolved on each run, so updates of Claude Code (new folders) are picked up.
+    claudePath: c.get("claudePath"),
     model: c.get("model"),
     effort: c.get("effort"),
     rulesFile: c.get("rulesFile"),
@@ -463,9 +464,10 @@ async function handleError(err) {
   if (err instanceof CancelledError) return;
   const msg = String(err && err.message ? err.message : err);
   if (msg === "CLAUDE_NOT_FOUND") {
-    return vscode.window.showErrorMessage(
-      "Claude Code CLI not found. Install Claude Code, or set 'reviewDeploy.claudePath' to the full path of claude.exe."
-    );
+    const pick = await vscode.window.showErrorMessage(core.claudeNotFoundMessage(), "Set Claude Path", "Install Claude Code");
+    if (pick === "Set Claude Path") vscode.commands.executeCommand("workbench.action.openSettings", "reviewDeploy.claudePath");
+    else if (pick === "Install Claude Code") vscode.env.openExternal(vscode.Uri.parse("https://claude.com/claude-code"));
+    return;
   }
   if (/log ?in|not logged|authenticat|\/login/i.test(msg)) {
     return vscode.window.showErrorMessage(
@@ -2074,7 +2076,7 @@ function chatModelChipHtml(root) {
 function chatErrorText(err) {
   const msg = String(err && err.message ? err.message : err);
   if (msg === "CLAUDE_NOT_FOUND") {
-    return "Claude Code CLI not found. Install Claude Code, or set 'reviewDeploy.claudePath' to the full path of claude.exe.";
+    return core.claudeNotFoundMessage();
   }
   if (/log ?in|not logged|authenticat|\/login/i.test(msg)) {
     return "Claude Code is not signed in. Run `claude` in a terminal and sign in, then try again.";
