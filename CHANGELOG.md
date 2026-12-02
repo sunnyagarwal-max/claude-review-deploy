@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - Fix: "Claude Code CLI not found" when Claude Code was installed. The CLI is now also found when it comes with the Claude Code VS Code extension (newest version), when it was installed with npm (Windows `claude.cmd` is now run correctly), and when it was installed after VS Code was started (the user PATH is re-read). The error now lists where it looked, with buttons to set the path or install Claude Code. A configured `claudePath` that no longer exists falls back to the automatic search.
 
