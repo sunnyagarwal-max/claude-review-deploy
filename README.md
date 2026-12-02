@@ -213,7 +213,13 @@ The report header also says who ran the review (your git `user.name` and `user.e
 - **Install:** search for *Salesforce Review & Deploy for Claude Code* in the VS Code Extensions view, or run `code --install-extension appsavio.claude-review-deploy`.
 - **Run from source:** clone this repository inside your Salesforce DX project, open the clone in VS Code and press **F5** (*Run Claude Review & Deploy*): the development window opens the folder that contains the clone. Or build a package with `npx @vscode/vsce package` and use *Extensions → … → Install from VSIX*. The extension has no npm dependencies.
 
-If the extension can't find `claude`, set `reviewDeploy.claudePath` to the full path, for example `C:\Users\<you>\.local\bin\claude.exe`.
+The extension finds Claude Code automatically, however it was installed:
+- the native installer (`~/.local/bin`)
+- your PATH, re-read on Windows so an install made after VS Code started is found
+- npm global installs
+- the copy bundled with the Claude Code VS Code extension
+
+If it still can't find it, the error lists where it looked. Set `reviewDeploy.claudePath` to the full path, for example `C:\Users\<you>\.local\bin\claude.exe`.
 
 ## Settings (`reviewDeploy.*`)
 

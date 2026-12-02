@@ -485,14 +485,152 @@ function collectFiles(deployPaths, maxFiles) {
 
 // --- Claude review ---------------------------------------------------------
 
-/** Find the Claude Code CLI. VS Code's PATH may not include ~/.local/bin. */
-function claudeExecutable(configured) {
-  if (configured && configured !== "claude") return configured;
-  const candidates = [
-    path.join(os.homedir(), ".local", "bin", process.platform === "win32" ? "claude.exe" : "claude"),
-    path.join(os.homedir(), ".claude", "local", process.platform === "win32" ? "claude.exe" : "claude")
+// --- Finding the Claude Code CLI ----------------------------------------------
+//
+// Claude Code can be installed several ways, and VS Code's PATH is often missing it (it keeps the
+// PATH it was started with). Checked in order:
+//   1. reviewDeploy.claudePath, if set and the file exists
+//   2. the native installer: ~/.local/bin, ~/.claude/local
+//   3. the PATH, plus (Windows) the user PATH from the registry, which includes installs made after
+//      VS Code started; for claude.exe, claude.cmd (npm) and claude
+//   4. npm's global folder (%APPDATA%\npm, ~/.npm-global/bin, /usr/local/bin, ...)
+//   5. the binary bundled with the Claude Code VS Code extension (newest version)
+
+const WIN = process.platform === "win32";
+let lastSearch = [];
+
+const isFile = (p) => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** The user's PATH as stored in the registry (Windows), so a newly installed CLI is found without restarting VS Code. */
+function registryUserPath() {
+  if (!WIN) return [];
+  try {
+    const out = execFileSync("reg", ["query", "HKCU\\Environment", "/v", "Path"], {
+      encoding: "utf8", timeout: 3000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"]
+    });
+    const m = /Path\s+REG_(?:EXPAND_)?SZ\s+(.*)/i.exec(out);
+    return m ? m[1].trim().replace(/%([^%]+)%/g, (_, v) => process.env[v] || `%${v}%`).split(";") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Newest claude binary bundled with the Claude Code VS Code extension (in VS Code, Insiders, Cursor or Windsurf). */
+function vscodeExtensionClaude() {
+  const bin = WIN ? "claude.exe" : "claude";
+  const found = [];
+  for (const dir of [".vscode", ".vscode-insiders", ".cursor", ".windsurf", ".vscode-server"]) {
+    const extDir = path.join(os.homedir(), dir, "extensions");
+    let names = [];
+    try {
+      names = fs.readdirSync(extDir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const m = /^anthropic\.claude-code-(\d+)\.(\d+)\.(\d+)/.exec(name);
+      if (!m) continue;
+      const p = path.join(extDir, name, "resources", "native-binary", bin);
+      if (isFile(p)) found.push({ p, v: m.slice(1).map(Number) });
+    }
+  }
+  found.sort((a, b) => b.v[0] - a.v[0] || b.v[1] - a.v[1] || b.v[2] - a.v[2]);
+  return found.map((f) => f.p);
+}
+
+/** Every place Claude Code may be installed, in the order they're tried. */
+function claudeCandidates() {
+  const home = os.homedir();
+  const names = WIN ? ["claude.exe", "claude.cmd", "claude"] : ["claude"];
+  const pathDirs = [...String(process.env.PATH || "").split(path.delimiter), ...registryUserPath()].filter(Boolean);
+  const npmDirs = WIN
+    ? [process.env.APPDATA && path.join(process.env.APPDATA, "npm"), process.env.npm_config_prefix]
+    : [path.join(home, ".npm-global", "bin"), path.join(home, ".local", "share", "npm", "bin"), "/usr/local/bin", "/opt/homebrew/bin", process.env.npm_config_prefix && path.join(process.env.npm_config_prefix, "bin")];
+  const list = [
+    path.join(home, ".local", "bin", WIN ? "claude.exe" : "claude"),
+    path.join(home, ".claude", "local", WIN ? "claude.exe" : "claude"),
+    ...pathDirs.flatMap((d) => names.map((n) => path.join(d, n))),
+    ...npmDirs.filter(Boolean).flatMap((d) => names.map((n) => path.join(d, n))),
+    ...vscodeExtensionClaude()
   ];
-  return candidates.find((c) => fs.existsSync(c)) || "claude";
+  const seen = new Set();
+  return list.filter((p) => {
+    const k = WIN ? path.resolve(p).toLowerCase() : path.resolve(p);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/**
+ * Find the Claude Code CLI. Returns its full path, or "claude" if it can't be found (which then
+ * fails with CLAUDE_NOT_FOUND; claudeSearchLocations() says where it looked).
+ */
+function claudeExecutable(configured) {
+  const searched = [];
+  if (configured && configured !== "claude") {
+    if (isFile(configured)) return configured;
+    searched.push(`${configured} (reviewDeploy.claudePath: not found)`);
+  }
+  for (const c of claudeCandidates()) {
+    if (isFile(c) && !(WIN && path.extname(c) === "" && isShellScript(c))) return c;
+    searched.push(c);
+  }
+  lastSearch = searched;
+  return "claude";
+}
+
+/** Places checked by the last failed search, shortened for an error message. */
+function claudeSearchLocations() {
+  const home = os.homedir();
+  const dirs = [...new Set(lastSearch.map((p) => (p.includes("(") ? p : path.dirname(p))))];
+  return dirs.map((d) => (d.startsWith(home) ? "~" + d.slice(home.length) : d));
+}
+
+/** The "not found" error, with where it looked. */
+function claudeNotFoundMessage() {
+  const where = claudeSearchLocations();
+  return "Claude Code CLI not found. Install Claude Code (claude.com/claude-code) and sign in with `claude`, " +
+    "or set reviewDeploy.claudePath to the full path of the claude executable." +
+    (where.length ? ` Looked in: ${where.slice(0, 12).join("; ")}${where.length > 12 ? "; …" : ""}; the Claude Code VS Code extension.` : "");
+}
+
+/** A file without an extension on Windows is usually npm's sh script for Git Bash, which Windows can't run. */
+function isShellScript(p) {
+  try {
+    return fs.readFileSync(p, "utf8").slice(0, 2) === "#!";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * How to start the CLI: { command, prefix }. npm installs a claude.cmd shim on Windows, which Node
+ * can't spawn without a shell (and a shell would mangle the JSON arguments), so run its target instead.
+ */
+function claudeCommand(exe) {
+  if (!WIN || !/\.(cmd|bat)$/i.test(exe)) return { command: exe, prefix: [] };
+  const dir = path.dirname(exe);
+  let target;
+  try {
+    const shim = fs.readFileSync(exe, "utf8");
+    const paths = [...shim.matchAll(/"%(?:~)?dp0%\\?([^"]+)"/gi)].map((m) => path.join(dir, m[1]));
+    target = paths.reverse().find((p) => !/node(\.exe)?$/i.test(p) && isFile(p));
+  } catch {
+    /* unreadable shim: try the usual package layout */
+  }
+  const pkg = path.join(dir, "node_modules", "@anthropic-ai", "claude-code");
+  target = target || [path.join(pkg, "bin", "claude.exe"), path.join(pkg, "cli.js")].find(isFile);
+  if (!target) return { command: exe, prefix: [] };
+  if (/\.exe$/i.test(target)) return { command: target, prefix: [] };
+  const node = isFile(path.join(dir, "node.exe")) ? path.join(dir, "node.exe") : "node";
+  return { command: node, prefix: [target] };
 }
 
 /** A source file with numbered lines, as Claude sees it. */
@@ -579,7 +717,8 @@ function runClaude(prompt, systemPrompt, schema, opts = {}, { name = "system", e
 
   return new Promise((resolve, reject) => {
     // Run outside the project so project hooks/CLAUDE.md don't interfere.
-    const child = spawn(claudeExecutable(opts.claudePath), args, { cwd: os.tmpdir(), windowsHide: true });
+    const { command, prefix } = claudeCommand(claudeExecutable(opts.claudePath));
+    const child = spawn(command, [...prefix, ...args], { cwd: os.tmpdir(), windowsHide: true });
     let stdout = "";
     let stderr = "";
     let cancelled = false;
@@ -1111,7 +1250,7 @@ async function reviewOutdated(root, comps, settings, log = () => {}) {
     } catch (err) {
       const msg = String(err && err.message ? err.message : err);
       errors.push(
-        `${names}: ${msg === "CLAUDE_NOT_FOUND" ? "Claude Code CLI not found (set reviewDeploy.claudePath in VS Code)" : msg}`
+        `${names}: ${msg === "CLAUDE_NOT_FOUND" ? `${claudeNotFoundMessage()} (set reviewDeploy.claudePath in VS Code)` : msg}`
       );
     }
   }
@@ -1123,7 +1262,7 @@ module.exports = {
   DEFAULT_SETTINGS, CODE_TYPES,
   extractSeverityRules, applySeverityRules, resolveRulesPath, readIfExists, parseSections, mergeRules,
   STANDARD_RULES_FILE, loadRules, severityRulesBlock, describeRules, currentUser, overridesSnapshot,
-  componentOf, collectFiles, claudeExecutable, buildUserMessage, findingKey, runClaude, runReview, blockingFindings,
+  componentOf, collectFiles, claudeExecutable, claudeCommand, claudeSearchLocations, claudeNotFoundMessage, buildUserMessage, findingKey, runClaude, runReview, blockingFindings,
   CHAT_SYSTEM_PROMPT, CHAT_SCHEMA, buildChatMessage, runChat,
   relPath, isInside, normPath,
   saveProjectSettings, loadProjectSettings,

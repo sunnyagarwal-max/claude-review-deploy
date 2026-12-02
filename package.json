@@ -168,7 +168,7 @@
         "reviewDeploy.claudePath": {
           "type": "string",
           "default": "claude",
-          "description": "Path to the Claude Code CLI. The review uses your Claude Code login, so no API key is needed."
+          "description": "Path to the Claude Code CLI. Leave as \"claude\" to find it automatically: the native installer (~/.local/bin), the PATH, npm global installs, and the binary bundled with the Claude Code VS Code extension. The review uses your Claude Code login, so no API key is needed."
         },
         "reviewDeploy.model": {
           "type": "string",
