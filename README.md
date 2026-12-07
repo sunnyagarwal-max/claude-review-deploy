@@ -96,6 +96,22 @@ Each answer also carries Claude's verdict on whether the functionality you're di
 
 Any other answer can be posted too: click **↗ Post summary on PR** under it, for example to send the developer the QA scenarios or the functional impact. Claude writes a short summary of the whole chat so far for every answer, for the developer to read without the chat. Expand **Comment the developer will see** to read it first. It's added to the report as a *low* comment, or with the severity of the chat's worst review point.
 
+### User stories from Jira or Asana
+
+Link the user story a pull request implements, and Claude checks the changes against it, **including the story's comments**. Comments often clarify or change the requirement, for example "also hide the button for read-only users", and Claude treats a later comment as an update to what was said before.
+
+1. In the PR review panel, under **📋 User stories**, click **＋ Link user story**. The first time, connect your account (or run **Review & Deploy: Connect Jira or Asana** from the Command Palette):
+   - **Jira Cloud:** your site (e.g. `https://yourcompany.atlassian.net`), your Atlassian email and an [API token](https://id.atlassian.com/manage-profile/security/api-tokens).
+   - **Jira Server / Data Center:** your site and a personal access token (leave the email empty).
+   - **Asana:** a personal access token (Asana → Settings → Apps → Developer apps), then the workspace.
+
+   Tokens are kept in your OS keychain (VS Code secret storage), never in settings or the project.
+2. Choose the **project** your stories are in. It's remembered for this workspace; change it with **Change project…** in the story list or **⚙ Jira / Asana**.
+3. Pick the story: search by title, type a key (`ACC-42` or just `42`) or paste a Jira or Asana link. Jira keys in the branch name or commit messages (e.g. `feature/ACC-42-account-list`) are suggested first.
+4. The story's description, acceptance criteria (Jira fields such as *Acceptance Criteria* or *Definition of Done*, Asana custom fields), subtasks and comments are shown in the panel. Click **✔ Check the changes against this story**. Claude answers criterion by criterion (✅ met, ⚠️ partly met, ❌ not met, ❓ can't tell from the changes), marks requirements that come from a comment, and lists what the changes don't cover. As with any chat answer, you can add its review points to the report or post the summary on the pull request.
+
+You can link several stories. They stay linked for **↻ Re-review** and are read again then, so new comments are included; **↻ Refresh** reads a story again at any time. Reports list the linked stories with links. Only what you link is read: Claude doesn't search Jira or Asana itself.
+
 ### Comments on the GitHub pull request
 
 Any of your comments can be posted on the pull request on GitHub (or GitHub Enterprise), where the developer sees it next to the code: click **↗ Post on PR** next to the comment under **Your comments**. This includes comments you wrote, review points added from the chat and chat summaries.

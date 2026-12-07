@@ -17,6 +17,7 @@ const { spawn } = require("child_process");
 const core = require("./review-core");
 const pr = require("./pr-core");
 const github = require("./github-pr");
+const tracker = require("./tracker");
 
 const PR_SCHEME = "pr-review-git";
 const STORE_KEY = "prReviews";
@@ -59,6 +60,8 @@ function register(context, helpers) {
   );
   setOpenContext();
   initDecisionStatus(context);
+  tracker.init(context);
+  context.subscriptions.push(vscode.commands.registerCommand("reviewDeploy.manageTrackers", () => tracker.manage()));
 }
 
 const esc = (s) => H.esc(s);
@@ -310,6 +313,7 @@ async function startPrReview(opts = {}) {
   if (!review) return;
 
   const state = buildState({ root, repo, info, author, changes, review, rules, instructions, previous, id });
+  if (state.stories.length) await refreshStories(state, { quiet: true });
   saveState(state);
   showPanel(state);
 }
@@ -434,6 +438,8 @@ function buildState({ root, repo, info, author, changes, review, rules, instruct
     usage: (changes.usage.entries || []).map((e) => pick(e, ["file", "name", "kind", "owner", "line", "annotations", "removed", "count", "testOnly"])),
     usageText: changes.usage.text || "",
     chat: [],
+    // User stories linked from Jira or Asana (with their comments), kept for the next review round.
+    stories: previous ? previous.stories || [] : [],
     round: previous ? (previous.round || 1) + 1 : 1
   };
 }
@@ -590,6 +596,7 @@ function buildReport(state) {
     counts: counts(items),
     items,
     excludedCount: state.findings.filter((f) => f.excluded).length,
+    stories: (state.stories || []).map((x) => pick(x, ["tracker", "key", "id", "title", "url", "status"])),
     followUp: state.followUp || [],
     carriedFollowUp: Boolean(state.carriedFollowUp),
     files: state.files.map((f) => pick(f, ["path", "oldPath", "status", "additions", "deletions", "reviewed", "reason"])),
@@ -681,6 +688,22 @@ function showPanel(state) {
         return sendChat(state, msg.text);
       case "chatStop":
         return stopChat(state);
+      case "linkStory":
+        return linkStory(state);
+      case "unlinkStory":
+        state.stories = (state.stories || []).filter((x, i) => i !== Number(msg.idx));
+        break;
+      case "refreshStory":
+        await refreshStories(state, { only: Number(msg.idx) });
+        break;
+      case "checkStory": {
+        const st = (state.stories || [])[Number(msg.idx)];
+        if (!st) return;
+        return sendChat(state, checkStoryQuestion(st));
+      }
+      case "manageTrackers":
+        await tracker.manage();
+        break;
       case "chatClear":
         if (chatJobs.has(state.id)) return;
         state.chat = [];
@@ -824,7 +847,7 @@ async function sendChat(state, text) {
     job.status = "Claude is thinking…";
     postChat(state);
     const settings = H.chatSettings ? H.chatSettings() : H.reviewSettings();
-    const out = await pr.runPrChat(pr.buildPrChatMessage(state, chatBlocks.get(state.id), history, question), {
+    const out = await pr.runPrChat(pr.buildPrChatMessage(state, chatBlocks.get(state.id), history, question, tracker.storiesForPrompt(state.stories)), {
       ...settings,
       onCancel: (fn) => (job.cancel = fn)
     });
@@ -1263,6 +1286,92 @@ const CHAT_STARTERS = [
   ["⚡ Functional impact", "What is the functional impact of these changes? What behaviour changes for users, which existing features or callers could be affected, and what could break?"],
   ["🧪 What to test in QA", "What should be tested in QA for this pull request? Give me test scenarios, including negative and bulk cases."]
 ];
+
+// --- User stories (Jira / Asana) ---------------------------------------------------------
+
+/** Pick a story from Jira or Asana and link it, with its comments, to this review. */
+async function linkStory(state) {
+  const hints = [state.head, ...(state.commits || []).map((c) => c.subject)];
+  const ref = await tracker.pickStory(hints);
+  if (!ref) return;
+  let story;
+  try {
+    story = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Reading the story and its comments from ${tracker.NAMES[ref.tracker]}…` },
+      () => tracker.fetchStory(ref.tracker, ref.id)
+    );
+  } catch (err) {
+    return vscode.window.showErrorMessage(err.message);
+  }
+  const list = (state.stories || []).filter((x) => !(x.tracker === story.tracker && x.id === story.id));
+  state.stories = [...list, story];
+  saveState(state);
+  const open = panels.get(state.id);
+  if (open) open.render({ anchor: "stories" });
+  const go = await vscode.window.showInformationMessage(
+    `Linked ${tracker.storyLabel(story)} (${story.commentCount} comment(s)). Check the pull request against it now?`,
+    "Check Now"
+  );
+  if (go === "Check Now") sendChat(state, checkStoryQuestion(story));
+}
+
+/** Read linked stories again (new comments, changed description). Keeps the old copy when it fails. */
+async function refreshStories(state, { only, quiet = false } = {}) {
+  const list = state.stories || [];
+  const failed = [];
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Reading the linked user stories…" }, () =>
+    Promise.all(list.map(async (x, i) => {
+      if (only !== undefined && i !== only) return;
+      try {
+        list[i] = await tracker.fetchStory(x.tracker, x.id);
+      } catch (err) {
+        failed.push(err.message);
+      }
+    }))
+  );
+  state.stories = list;
+  if (failed.length) {
+    const msg = `${failed[0]}${failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""}. The copy read earlier is used.`;
+    quiet ? vscode.window.showWarningMessage(msg) : vscode.window.showErrorMessage(msg);
+  }
+}
+
+function checkStoryQuestion(st) {
+  return `Check the changes in this pull request against the user story ${tracker.storyLabel(st)} (in <user_stories>), including what was clarified or changed in its comments. Go through each acceptance criterion and requirement: is it implemented completely and correctly? Tell me what is missing or wrong.`;
+}
+
+function storiesHtml(s) {
+  const date = (d) => (d ? new Date(d).toLocaleString() : "");
+  const cards = (s.stories || [])
+    .map((st, i) => {
+      const crit = (st.fields || []).map((f) => `<div class="st-field"><b>${esc(f.name)}</b><div class="st-text">${esc(f.text)}</div></div>`).join("");
+      const subs = (st.subtasks || []).length ? `<div class="st-field"><b>Subtasks</b><ul class="st-subs">${st.subtasks.map((x) => `<li>${x.done ? "☑" : "☐"} ${esc(x.name)}</li>`).join("")}</ul></div>` : "";
+      const comments = (st.comments || [])
+        .map((c) => `<div class="st-comment"><div class="who">${esc(c.author || "unknown")} · ${esc(date(c.at))}</div><div class="st-text">${esc(c.text)}</div></div>`)
+        .join("");
+      return `<details class="item story">
+      <summary><span class="tag">${esc(tracker.NAMES[st.tracker] || st.tracker)}</span><span class="title">${esc(tracker.storyLabel(st))}</span>
+        ${st.status ? `<span class="tag">${esc(st.status)}</span>` : ""}<span class="hint">${Number(st.commentCount) || 0} comment(s)</span></summary>
+      <div class="body">
+        <div class="chat-actions">
+          <button class="primary small check-story" data-idx="${i}" title="Ask Claude whether the changes implement this story, including its comments">✔ Check the changes against this story</button>
+          <a href="#" class="ext" data-url="${esc(st.url)}">Open in ${esc(tracker.NAMES[st.tracker] || "")} ↗</a>
+          <button class="small refresh-story" data-idx="${i}" title="Read the story and its comments again">↻ Refresh</button>
+          <button class="small unlink-story" data-idx="${i}">✕ Unlink</button>
+        </div>
+        <div class="hint">${[st.type, st.assignee && `assignee ${st.assignee}`, st.parent && `parent ${st.parent}`, `read ${date(st.fetchedAt)}`].filter(Boolean).map(esc).join(" · ")}</div>
+        <div class="st-field"><b>Description</b><div class="st-text">${esc(st.description || "(empty)")}</div></div>
+        ${crit}${subs}
+        <div class="st-field"><b>Comments${st.commentCount > (st.comments || []).length ? ` (latest ${st.comments.length} of ${st.commentCount})` : ""}</b>${comments || `<div class="hint">No comments.</div>`}</div>
+      </div></details>`;
+    })
+    .join("");
+  return `
+  <h3 id="stories">📋 User stories</h3>
+  <p class="hint">Link the Jira or Asana story this pull request implements. Claude then checks the changes against its description, acceptance criteria, subtasks and comments (comments often change the requirement). Stories stay linked for re-reviews and are read again then.</p>
+  ${cards}
+  <div class="chat-actions"><button id="linkStory">＋ Link user story</button><button id="manageTrackers" class="small" title="Connect Jira or Asana, change the project or disconnect">⚙ Jira / Asana</button></div>`;
+}
 
 function chatSectionHtml(s) {
   const job = chatJobs.get(s.id);
@@ -1786,6 +1895,8 @@ async function openReportForDeveloper(uri) {
       const doc = await vscode.workspace.openTextDocument(abs);
       const l = Math.max(0, (Number(msg.line) || 1) - 1);
       revealLine(await vscode.window.showTextDocument(doc, { viewColumn: codeColumnFor(panel), selection: new vscode.Range(l, 0, l, 0) }), l);
+    } else if (msg.type === "openUrl") {
+      if (/^https?:\/\//.test(String(msg.url || ""))) vscode.env.openExternal(vscode.Uri.parse(String(msg.url)));
     } else if (msg.type === "done") {
       const all = doneAll();
       const set = new Set(all[report.id] || []);
@@ -1931,6 +2042,11 @@ const STYLE = `
   .points { border-top: 1px dashed var(--vscode-panel-border, #d0d7de); margin-top: 6px; padding-top: 4px; }
   .point { margin: 6px 0; } .point-text { white-space: pre-wrap; margin: 2px 0 4px; font-size: 12px; }
   .chat-actions { display: flex; gap: 6px; margin: 6px 0 12px; }
+  .story .chat-actions { flex-wrap: wrap; align-items: center; margin: 4px 0 8px; }
+  .st-field { margin: 8px 0; } .st-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92em; }
+  .st-comment { border-left: 3px solid var(--vscode-panel-border, #d0d7de); padding: 2px 8px; margin: 6px 0; }
+  ul.st-subs { list-style: none; padding-left: 4px; margin: 4px 0; }
+  .stories-line { margin: 6px 0; }
   .msg.breaks { border-color: #f85149; }
   .verdict { font-weight: 600; } .verdict.breaks { color: #f85149; } .verdict.works { color: #3fb950; } .verdict.unclear { color: #d29922; }
   .post-summary { border-top: 1px dashed #f85149; margin-top: 8px; padding-top: 6px; }
@@ -1992,6 +2108,7 @@ function renderReport(r, { mode, webview, done } = {}) {
   ${prHeaderHtml(r)}
   <p class="meta">Reviewed ${esc(new Date(r.reviewedAt).toLocaleString())} by ${esc(r.reviewer)} with Claude (${esc(r.model)}, effort ${esc(r.effort)}) · ${esc(r.repository)}</p>
   <div class="verdict ${DECISIONS[r.decision][1]}">${DECISIONS[r.decision][0]}</div>
+  ${(r.stories || []).length ? `<p class="stories-line"><b>User stor${r.stories.length > 1 ? "ies" : "y"}:</b> ${r.stories.map((x) => `<a href="${esc(x.url)}"${dev ? ` class="ext" data-url="${esc(x.url)}"` : ""}>${esc(tracker.storyLabel(x))}</a>${x.status ? ` (${esc(x.status)})` : ""}`).join(" · ")}</p>` : ""}
   ${r.generalNote ? `<div class="note-box">${esc(r.generalNote)}</div>` : ""}
   ${r.summary ? `<p class="summary"><b>Summary:</b> ${esc(r.summary)}</p>` : ""}
   <div class="counts"><span>🔴 Critical: <b>${c.critical}</b></span><span>🟠 High: <b>${c.high}</b></span><span>🟡 Medium: <b>${c.medium}</b></span><span>⚪ Low: <b>${c.low}</b></span></div>
@@ -2007,6 +2124,8 @@ function renderReport(r, { mode, webview, done } = {}) {
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a.loc");
     if (a) { e.preventDefault(); vscode.postMessage({ type: "open", file: a.dataset.file, line: Number(a.dataset.line) }); }
+    const ext = e.target.closest("a.ext");
+    if (ext) { e.preventDefault(); vscode.postMessage({ type: "openUrl", url: ext.dataset.url }); }
   });
   document.querySelectorAll("input.done").forEach((b) => b.addEventListener("change", () => {
     b.closest("details").classList.toggle("done", b.checked);
@@ -2038,6 +2157,7 @@ function renderMarkdown(r, { forPr = false } = {}) {
     ""
   ];
   if (r.generalNote) out.push("> " + r.generalNote.replace(/\r?\n/g, "\n> "), "");
+  if ((r.stories || []).length) out.push(`**User stor${r.stories.length > 1 ? "ies" : "y"}:** ${r.stories.map((x) => `[${tracker.storyLabel(x).replace(/[[\]]/g, "")}](${x.url})${x.status ? ` (${x.status})` : ""}`).join(" · ")}`, "");
   if (r.summary) out.push(`**Summary:** ${r.summary}`, "");
   out.push(`## To change (${r.items.length})`, "");
   if (!r.items.length) out.push("Nothing to change.", "");
@@ -2147,6 +2267,7 @@ function renderReviewPanel(webview, s, view = {}) {
     <textarea id="cText" rows="2" placeholder="What should the developer change?"></textarea>
     <div style="margin-top:6px"><button id="cAdd">＋ Add comment</button> <span class="hint">Tip: right-click a line in the diff or in a file → "Add Comment to PR Review".</span></div>
   </div>
+  ${storiesHtml(s)}
   ${chatSectionHtml(s)}
   <details><summary><b>Files (${s.files.length}) and commits (${(s.commits || []).length})</b></summary>
     ${filesHtml(s, true)}${commitsHtml(s.commits)}
@@ -2220,6 +2341,12 @@ function renderReviewPanel(webview, s, view = {}) {
     if (yes) { yes.disabled = true; return post({ type: "chatPostSummary", msg: Number(yes.dataset.msg) }); }
     const no = e.target.closest("button.post-no");
     if (no) return post({ type: "chatSkipSummary", msg: Number(no.dataset.msg) });
+    const chk = e.target.closest("button.check-story");
+    if (chk) { document.getElementById("chat").scrollIntoView({ behavior: "smooth" }); return vscode.postMessage({ type: "checkStory", idx: Number(chk.dataset.idx) }); }
+    const rf = e.target.closest("button.refresh-story");
+    if (rf) { rf.disabled = true; rf.textContent = "Reading…"; return post({ type: "refreshStory", idx: Number(rf.dataset.idx) }); }
+    const ul = e.target.closest("button.unlink-story");
+    if (ul) return post({ type: "unlinkStory", idx: Number(ul.dataset.idx) });
   });
   window.addEventListener("message", (e) => {
     const m = e.data;
@@ -2233,6 +2360,8 @@ function renderReviewPanel(webview, s, view = {}) {
     if (last) last.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
   for (const id of ["send", "postReport", "record", "download", "rereview", "close"]) document.getElementById(id).onclick = () => vscode.postMessage({ type: id });
+  document.getElementById("linkStory").onclick = () => post({ type: "linkStory" });
+  document.getElementById("manageTrackers").onclick = () => post({ type: "manageTrackers" });
   // Remember where the reviewer is, so a re-render, or the panel being hidden behind an editor and shown
   // again, doesn't jump back to the top. Only scrolling the reviewer does counts: while the panel is hidden,
   // VS Code resets its scroll position to 0, and that must not be remembered.
@@ -2259,7 +2388,8 @@ function renderReviewPanel(webview, s, view = {}) {
   if (focused) focused.classList.add("focus");
   const y = ${view.scrollY !== undefined ? Number(view.scrollY) || 0 : "st.scrollY"};
   if (${view.scrollY !== undefined ? "true" : "false"}) keepY(y);
-  if (y) window.scrollTo(0, y);`;
+  if (y) window.scrollTo(0, y);
+  ${view.anchor ? `{ const el = document.getElementById(${JSON.stringify(String(view.anchor))}); if (el) { el.scrollIntoView(); keepY(window.scrollY); } }` : ""}`;
   return page(`PR review: ${s.head} → ${s.base}`, body, { webview, nonce, script });
 }
 

@@ -2,7 +2,7 @@
   "name": "claude-review-deploy",
   "displayName": "Salesforce Review & Deploy for Claude Code",
   "description": "Reviews Salesforce Apex, LWC, Aura and Visualforce with Claude Code before you deploy, blocks deploys until findings are fixed, reviews pull requests between branches, and reports any rule overrides.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "publisher": "appsavio",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -21,6 +21,9 @@
     "code review",
     "pull request",
     "pr review",
+    "jira",
+    "asana",
+    "user story",
     "claude",
     "claude code",
     "deploy",
@@ -120,6 +123,12 @@
         "command": "reviewDeploy.openPrReport",
         "title": "Open PR Review Report",
         "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.manageTrackers",
+        "title": "Connect Jira or Asana (User Stories for PR Reviews)",
+        "category": "Review & Deploy",
+        "icon": "$(plug)"
       },
       {
         "command": "reviewDeploy.showPrDecisions",
