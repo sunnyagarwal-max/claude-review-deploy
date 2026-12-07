@@ -110,7 +110,7 @@ Link the user story a pull request implements, and Claude checks the changes aga
 3. Pick the story: search by title, type a key (`ACC-42` or just `42`) or paste a Jira or Asana link. Jira keys in the branch name or commit messages (e.g. `feature/ACC-42-account-list`) are suggested first.
 4. The story's description, acceptance criteria (Jira fields such as *Acceptance Criteria* or *Definition of Done*, Asana custom fields), subtasks and comments are shown in the panel. Click **✔ Check the changes against this story**. Claude answers criterion by criterion (✅ met, ⚠️ partly met, ❌ not met, ❓ can't tell from the changes), marks requirements that come from a comment, and lists what the changes don't cover. As with any chat answer, you can add its review points to the report or post the summary on the pull request.
 
-You can link several stories. They stay linked for **↻ Re-review** and are read again then, so new comments are included; **↻ Refresh** reads a story again at any time. Reports list the linked stories with links. Only what you link is read: Claude doesn't search Jira or Asana itself.
+You can link several stories, for example when one pull request delivers more than one. Then **✔ Check the changes against all N stories** checks them together: one section per story with its status (implemented, partly, not implemented), the overall result, requirements of different stories that conflict, and changes that belong to none of the stories. They stay linked for **↻ Re-review** and are read again then, so new comments are included; **↻ Refresh** reads a story again at any time. Reports list the linked stories with links. Only what you link is read: Claude doesn't search Jira or Asana itself.
 
 ### Comments on the GitHub pull request
 

@@ -696,6 +696,9 @@ function showPanel(state) {
       case "refreshStory":
         await refreshStories(state, { only: Number(msg.idx) });
         break;
+      case "checkAllStories":
+        if ((state.stories || []).length < 2) return;
+        return sendChat(state, checkAllStoriesQuestion(state.stories));
       case "checkStory": {
         const st = (state.stories || [])[Number(msg.idx)];
         if (!st) return;
@@ -1313,11 +1316,14 @@ async function linkStory(state) {
   saveState(state);
   const open = panels.get(state.id);
   if (open) open.render({ anchor: "stories" });
+  const all = state.stories.length;
   const go = await vscode.window.showInformationMessage(
-    `Linked ${tracker.storyLabel(story)} (${story.commentCount} comment(s)). Check the pull request against it now?`,
-    "Check Now"
+    `Linked ${tracker.storyLabel(story)} (${story.commentCount} comment(s)). Check the pull request against ${all > 1 ? `it, or against all ${all} linked stories` : "it"} now?`,
+    "Check This Story",
+    ...(all > 1 ? [`Check All ${all} Stories`] : [])
   );
-  if (go === "Check Now") sendChat(state, checkStoryQuestion(story));
+  if (go === "Check This Story") sendChat(state, checkStoryQuestion(story));
+  else if (go && go.startsWith("Check All")) sendChat(state, checkAllStoriesQuestion(state.stories));
 }
 
 /** Read linked stories again (new comments, changed description). Keeps the old copy when it fails. */
@@ -1339,6 +1345,10 @@ async function refreshStories(state, { only, quiet = false } = {}) {
     const msg = `${failed[0]}${failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""}. The copy read earlier is used.`;
     quiet ? vscode.window.showWarningMessage(msg) : vscode.window.showErrorMessage(msg);
   }
+}
+
+function checkAllStoriesQuestion(stories) {
+  return `Check the changes in this pull request against ALL ${stories.length} linked user stories (in <user_stories>): ${stories.map((x) => tracker.storyLabel(x)).join("; ")}. Include what was clarified or changed in each story's comments. For each story, go through its acceptance criteria and requirements and say whether it is implemented completely and correctly. Then give the overall result, conflicts between the stories, and changes that belong to none of them.`;
 }
 
 function checkStoryQuestion(st) {
@@ -1374,6 +1384,8 @@ function storiesHtml(s) {
   return `
   <h3 id="stories">📋 User stories</h3>
   <p class="hint">Link the Jira or Asana story this pull request implements. Claude then checks the changes against its description, acceptance criteria, subtasks and comments (comments often change the requirement). Stories stay linked for re-reviews and are read again then.</p>
+  ${(s.stories || []).length > 1 ? `<div class="all-stories"><button class="primary" id="checkAllStories" title="Ask Claude whether the changes implement every linked story, including their comments, with an overall result">✔ Check the changes against all ${s.stories.length} stories</button>
+    <span class="hint">One answer: a section per story, the overall result, conflicts between the stories and changes that belong to none of them.</span></div>` : ""}
   ${cards}
   <div class="chat-actions tracker-row"><button id="linkStory">＋ Link user story</button><button id="manageTrackers" class="small" title="Connect Jira or Asana, change the project or disconnect">⚙ Jira / Asana</button>
     ${trackerStatusHtml()}</div>`;
@@ -2063,6 +2075,7 @@ const STYLE = `
   .chat-actions { display: flex; gap: 6px; margin: 6px 0 12px; }
   .story .chat-actions { flex-wrap: wrap; align-items: center; margin: 4px 0 8px; }
   .tracker-row { flex-wrap: wrap; align-items: center; }
+  .all-stories { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 10px; }
   .tracker-status { font-size: .85em; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--vscode-panel-border, #d0d7de); overflow-wrap: anywhere; }
   .st-field { margin: 8px 0; } .st-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92em; }
   .st-comment { border-left: 3px solid var(--vscode-panel-border, #d0d7de); padding: 2px 8px; margin: 6px 0; }
@@ -2362,6 +2375,7 @@ function renderReviewPanel(webview, s, view = {}) {
     if (yes) { yes.disabled = true; return post({ type: "chatPostSummary", msg: Number(yes.dataset.msg) }); }
     const no = e.target.closest("button.post-no");
     if (no) return post({ type: "chatSkipSummary", msg: Number(no.dataset.msg) });
+    if (e.target.closest("#checkAllStories")) { document.getElementById("chat").scrollIntoView({ behavior: "smooth" }); return vscode.postMessage({ type: "checkAllStories" }); }
     const chk = e.target.closest("button.check-story");
     if (chk) { document.getElementById("chat").scrollIntoView({ behavior: "smooth" }); return vscode.postMessage({ type: "checkStory", idx: Number(chk.dataset.idx) }); }
     const rf = e.target.closest("button.refresh-story");

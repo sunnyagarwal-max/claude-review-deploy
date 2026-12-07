@@ -526,6 +526,10 @@ The reviewer may:
 - Go criterion by criterion with ✅ Met, ⚠️ Partly met, ❌ Not met or ❓ Can't tell from the changes, a short reason and file:line. Mark the criteria that come from a comment with "(from comment by <name>, <date>)".
 - Then list requirements of the story that nothing in the changes touches, and changes that go beyond the story, one line each.
 - Set functionality from the result: "breaks" when a requirement is clearly not met or broken by the changes, "works" when all are met, "unclear" when it depends on code you can't see.
+When asked to check the changes against ALL the linked stories (a pull request often delivers several stories):
+- Start with a one-line overall answer, e.g. "2 of 3 stories are fully implemented; ACC-44 is missing the export.", then one short section per story, headed with its reference and title, with the criterion-by-criterion check above, and one status line per story: ✅ Implemented, ⚠️ Partly implemented, ❌ Not implemented, ❓ Can't tell.
+- Attribute each change to the story it implements. Then list, one line each: requirements of different stories that conflict with each other or with the same changed code, and changes that belong to none of the linked stories.
+- functionality is "breaks" if any story has a requirement that is clearly not met or broken; the summary for the developer covers every story, briefly.
 
 Keep every answer short, simple and easy to understand:
 - Start with a one-line direct answer (for example "No, bulk orders don't get the discount."), then at most 5 short bullet points with the key reasons. No long paragraphs, no repeated points, no headings unless the answer has separate parts.
