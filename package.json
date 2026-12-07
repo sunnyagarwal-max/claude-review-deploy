@@ -1,8 +1,8 @@
 {
   "name": "claude-review-deploy",
   "displayName": "Salesforce Review & Deploy for Claude Code",
-  "description": "Reviews Salesforce Apex, LWC, Aura and Visualforce with Claude Code before you deploy, blocks deploys until findings are fixed, and reports any rule overrides.",
-  "version": "0.1.2",
+  "description": "Reviews Salesforce Apex, LWC, Aura and Visualforce with Claude Code before you deploy, blocks deploys until findings are fixed, reviews pull requests between branches, and reports any rule overrides.",
+  "version": "0.2.0",
   "publisher": "appsavio",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -19,6 +19,8 @@
     "apex",
     "lwc",
     "code review",
+    "pull request",
+    "pr review",
     "claude",
     "claude code",
     "deploy",
@@ -97,10 +99,49 @@
         "title": "Apply Changes",
         "category": "Review & Deploy",
         "icon": "$(check)"
+      },
+      {
+        "command": "reviewDeploy.reviewPullRequest",
+        "title": "Review Pull Request with Claude",
+        "category": "Review & Deploy",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "reviewDeploy.showPrReviews",
+        "title": "Show Saved Pull Request Reviews",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.addPrComment",
+        "title": "Add Comment to PR Review",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.openPrReport",
+        "title": "Open PR Review Report",
+        "category": "Review & Deploy"
+      },
+      {
+        "command": "reviewDeploy.showPrDecisions",
+        "title": "Show Pull Request Decisions",
+        "category": "Review & Deploy",
+        "icon": "$(checklist)"
       }
     ],
     "menus": {
+      "scm/title": [
+        {
+          "command": "reviewDeploy.reviewPullRequest",
+          "when": "scmProvider == git",
+          "group": "navigation"
+        }
+      ],
       "explorer/context": [
+        {
+          "command": "reviewDeploy.openPrReport",
+          "when": "resourceFilename =~ /pr-review.*\\.json$/",
+          "group": "navigation@2"
+        },
         {
           "command": "reviewDeploy.showBlockedHere",
           "when": "resourcePath in reviewDeploy.blockedPaths",
@@ -136,6 +177,11 @@
       ],
       "editor/context": [
         {
+          "command": "reviewDeploy.addPrComment",
+          "when": "reviewDeploy.prReviewOpen",
+          "group": "navigation@-2"
+        },
+        {
           "command": "reviewDeploy.showBlockedHere",
           "when": "resourcePath in reviewDeploy.blockedPaths",
           "group": "navigation@-1"
@@ -159,6 +205,10 @@
         {
           "command": "reviewDeploy.applyFix",
           "when": "false"
+        },
+        {
+          "command": "reviewDeploy.addPrComment",
+          "when": "reviewDeploy.prReviewOpen"
         }
       ]
     },
@@ -277,6 +327,40 @@
           "type": "number",
           "default": 60,
           "description": "Maximum number of files sent for a single review."
+        },
+        "reviewDeploy.prTargetBranch": {
+          "type": "string",
+          "default": "",
+          "description": "Pull request reviews: the TARGET branch, where the changes will be merged, e.g. qa or origin/qa. It is suggested at the top of step 2/2. Leave empty to pick it each time; the last branch you picked is suggested first.",
+          "examples": ["origin/qa", "qa", "origin/uat"]
+        },
+        "reviewDeploy.prSourceBranch": {
+          "type": "string",
+          "default": "",
+          "description": "Pull request reviews: the SOURCE branch, where the developer pushed the changes to review, e.g. dev or origin/dev. It is suggested at the top of step 1/2. Leave empty to pick it each time; the last branch you picked is suggested first.",
+          "examples": ["origin/dev", "dev", "origin/feature/my-change"]
+        },
+        "reviewDeploy.prContextLines": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Pull request reviews: unchanged lines sent around each change so Claude understands it. Claude never sees whole files."
+        },
+        "reviewDeploy.prMaxDiffKb": {
+          "type": "number",
+          "default": 400,
+          "minimum": 20,
+          "description": "Pull request reviews: most diff text (KB) sent in one review. Files beyond it are listed as not reviewed."
+        },
+        "reviewDeploy.prFetchBeforeReview": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pull request reviews: run git fetch first, so the latest pushed branches are compared."
+        },
+        "reviewDeploy.prShareDecisions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pull request reviews: share the reviewer's decision (Approved, Changes requested…) through the git remote, as a git note on the reviewed commit (refs/notes/review-deploy), so the developer and other reviewers see it in the status bar and in \"Show Pull Request Decisions\". It doesn't change any branch. Turn off to keep decisions in your local repository only."
         }
       }
     }

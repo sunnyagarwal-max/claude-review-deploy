@@ -47,6 +47,78 @@ Reviews a Salesforce component with Claude **before** you deploy it. Click the b
 
    The default file name is `<component>-review-<yyyymmdd-hhmm>.pdf`, saved in the workspace root. In PDF and HTML reports, every finding is shown expanded. Each report includes the date, model, verdict, deploy-gate status and severity counts, then the list of findings with their fixes and sample code, the dismissed findings, the files reviewed, and your instructions for that run.
 
+## Reviewing a pull request (e.g. dev → QA)
+
+A reviewer can have Claude review **only what a pull request changes**, not the whole code, add their own suggestions, and send the developer a report of what to fix. It compares git branches locally, so it works whether your pull requests are on GitHub, Azure DevOps, Bitbucket or GitLab, with no tokens to set up.
+
+1. Run **Review & Deploy: Review Pull Request with Claude** from the Command Palette, or click the pull request icon in the **Source Control** view's title bar.
+2. The extension fetches the latest branches. Each branch is assumed to be one developer's work, so every change on it is reviewed and the report goes to that developer (the author with the most commits). Then pick:
+   - the **source branch** with the developer's changes (for example `origin/dev`)
+   - the **target branch** it merges into (for example `origin/qa`)
+   - optional instructions for this review
+3. Claude gets only the changed lines of each file, from the point where the branches split, plus `prContextLines` unchanged lines around each change. Changes already on the target branch aren't counted. It reviews them against the standard and project rules. Personal overrides don't apply to pull request reviews.
+4. The **PR review panel** shows Claude's summary, a suggested decision and the findings. Each finding shows who changed that line. As the reviewer you can:
+   - click a location to see that change as a side-by-side diff of the two branches, at the cited line (only that line is highlighted). Files the pull request adds or deletes open as the file itself. The code opens next to the panel, and the panel stays on the item you clicked
+   - untick **Include in the developer's report** to leave a finding out (it isn't reported again in the next round)
+   - change a finding's severity, and add **your note** to it
+   - add **your own comments** on any file and line, in the panel or by right-clicking a line in the editor or the diff: **Add Comment to PR Review**
+   - choose the decision (**Changes requested**, **Approved with comments**, **Approved**) and write an overall message. Click **📌 Record Decision** to record it (see [Decisions](#pull-request-decisions) below); **Send to Developer** records it too.
+5. **📤 Send to Developer** offers:
+   - **Email the developer**: saves the report as PDF, plus a `.json` copy, and opens a draft in your mail app addressed to the developers who wrote the lines in the report (from git). Attach the two saved files and send it.
+   - **Copy as Markdown**: paste it into the pull request, Teams, Slack or Jira.
+   - **Save report file**: PDF, HTML, Markdown or JSON. A `.json` copy is always saved alongside.
+6. After the developer pushes fixes, click **↻ Re-review**, or start a review of the same branches again. Claude checks each item sent last time and the report gets a **Follow-up on the previous review** section with how many are fixed, along with any new findings. Items that are still not fixed are shown again in full (description, what to change, suggested code, your earlier note), tagged **✗ Not fixed** with Claude's note on what is still wrong. They stay in the developer's report and are checked again in the next round.
+
+**For the developer:** run **Review & Deploy: Open PR Review Report** and pick the `.json` file. You can also right-click a `*pr-review*.json` file in the Explorer. Every item is listed with what to change, the reviewer's note and the suggested code. Click an item's location to open that line, and tick **Done** as you fix each one.
+
+### Unused and broken methods
+
+Before the review, the extension lists every method or function whose declaration the pull request adds or removes (Apex methods, LWC functions and handlers, Aura controller and helper functions) and searches the **whole source branch** for where each one is used. It finds LWC imports such as `@salesforce/apex/AccountService.getAccounts`, template bindings (`onclick={handleSave}`), Aura `c.method` calls and Visualforce `{!total}` bindings (for `getTotal()`). Claude gets this list and reports:
+
+- **unused methods:** for example, three `@AuraEnabled` methods were added but the LWC calls only one of them, an LWC handler the template never uses, or a method only tests call. Methods the platform calls (batch, schedulable, queueable, REST, invocable, trigger handlers, LWC lifecycle hooks) and LWC `@api` methods aren't reported.
+- **broken references:** a removed method or Apex class that something still calls, which would fail to compile.
+
+The review panel shows the list under **Methods added or removed**, with where each method is used. Click a location to open it.
+
+### Ask Claude about the pull request
+
+The review panel has a chat (**💬 Ask Claude**). Like the review, Claude sees **only the changes in the pull request**: the changed lines with `prContextLines` unchanged lines around them, plus the lines elsewhere that call the methods the pull request adds or removes. It never gets whole files or the rest of the project, and it has no access to your files. For example:
+
+- Paste a **requirement, user story or acceptance criteria** and ask whether the changes implement it. Claude follows the changed LWC/Aura UI, Apex, queries, triggers and metadata, and answers criterion by criterion (met, partly met, not met, or can't tell from the changes) with file and line references, plus gaps and edge cases.
+- Ask about the **functional impact**: what changes for users, which existing features or callers could be affected, and what could break. You can also ask which methods are unused or what to test in QA (there are buttons for these).
+
+When Claude finds problems, it lists them as **Suggested review points**. Click **＋ Add to report** to add one to the developer's report as your comment.
+
+Each answer also carries Claude's verdict on whether the functionality you're discussing will work with the changes: **✅ Will work**, **❌ Will break** or **❓ Can't tell**. When Claude thinks the changes **will break** it, the chat asks right away: *"Do you want to post the chat summary as a comment on this change?"* Expand **Comment the developer will see** to preview the summary Claude wrote for the developer: what breaks, where (file:line) and how to fix it. Then:
+
+- **Yes, post comment** adds the summary to the developer's report as your comment, tagged *chat summary*, and posts it on the **GitHub pull request** (see below). If the repository isn't on GitHub, or you don't sign in, it's shared on the reviewed commit through the git remote instead, the same way as decisions (`prShareDecisions`). The developer then sees it in the status bar on their branch and in **Show Pull Request Decisions**, where they can read it in full, open the file at the line or copy it.
+- **No** leaves it out. You can still post it later with **Post the chat summary anyway**.
+
+Any other answer can be posted too: click **↗ Post summary on PR** under it, for example to send the developer the QA scenarios or the functional impact. Claude writes a short summary of the whole chat so far for every answer, for the developer to read without the chat. Expand **Comment the developer will see** to read it first. It's added to the report as a *low* comment, or with the severity of the chat's worst review point.
+
+### Comments on the GitHub pull request
+
+Any of your comments can be posted on the pull request on GitHub (or GitHub Enterprise), where the developer sees it next to the code: click **↗ Post on PR** next to the comment under **Your comments**. This includes comments you wrote, review points added from the chat and chat summaries.
+
+- It signs in with VS Code's own GitHub account (the Accounts menu), so no token is needed. The first time, VS Code asks you to allow it. If your organization uses SSO, authorize VS Code for it when GitHub asks.
+- The pull request is found from the review's branches (for example `dev` into `qa`) in the repository of the git remote. If there are several, you pick one. If there's none, you can type its number or URL. The pull request is remembered with the review.
+- A comment on a line the pull request changed is posted on that line in **Files changed**. Other comments are posted in the pull request's conversation, with the file and line in the text.
+- Once posted, the button becomes **✓ On PR #42**, which opens the comment on GitHub.
+- **↗ Post Report on PR** (also in **Send to Developer**) posts the whole review report as one comment: decision, counts, every item to change with its fix, the follow-up on the previous review and the files. It records your decision, like Send to Developer. Posting again in the same review round updates that comment instead of adding a new one, and a re-review posts a new one. Email addresses are left out, because everyone with access to the repository can read the pull request.
+- Salesforce annotations such as `@AuraEnabled`, `@wire` or `@api` aren't turned into GitHub @mentions, so no GitHub user is notified by mistake. The chat is saved with the review and uses the chat model (`chatModel` / `chatEffort`). You can also put the requirement in the extra instructions when you start the review.
+
+### Pull request decisions
+
+The reviewer's decision is recorded on the reviewed commit (the head of the source branch) and shared through the same git remote as the code, so **both the reviewer and the developer can see it in VS Code**:
+
+- **Status bar:** on a branch that has a decision, the status bar shows it, for example **✓ PR: Approved** or **⊗ PR: Changes requested**. Hover for who decided, when, the number of items to fix and the reviewer's message. If commits were pushed after the decision, it shows **(+N new)**: ask the reviewer for a re-review.
+- **Review & Deploy: Show Pull Request Decisions** (or click the status bar item) lists every decision in the repository, newest first, for every branch, with the reviewer, the date and the commit. Pick one to see the details or to reopen the saved review.
+- The review panel lists the decisions recorded for that review, and whether each was shared.
+
+Decisions are stored as git notes (`refs/notes/review-deploy`). They don't change any branch, file or commit, and need only the same git access as pushing code. They're fetched when VS Code starts, every 10 minutes and when you open the list. Each decision is kept, so the history (for example *Changes requested*, then *Approved* after the fixes) stays visible. Set `prShareDecisions` to `false` to keep decisions in your local repository only.
+
+Pull request reviews are saved in the workspace. **Review & Deploy: Show Saved Pull Request Reviews** reopens them without using tokens.
+
 ## Choosing the Claude model
 
 You can change the model (and effort) used for reviews and for the chat. The choice is saved in this project's workspace settings (`.vscode/settings.json`).
@@ -240,3 +312,9 @@ If it still can't find it, the error lists where it looked. Set `reviewDeploy.cl
 | `targetOrg` | *(empty)* | `--target-org` alias (empty means the project default) |
 | `maxFiles` | `60` | Most files sent per review |
 | `pdfBrowserPath` | *(empty)* | Edge or Chrome executable used to create PDF reports (found automatically when empty) |
+| `prSourceBranch` | *(empty)* | Branch suggested as the pull request source, e.g. `origin/dev` (the last one picked comes first) |
+| `prTargetBranch` | *(empty)* | Branch suggested as the pull request target, e.g. `origin/qa` |
+| `prContextLines` | `10` | Unchanged lines sent around each change in a pull request review |
+| `prMaxDiffKb` | `400` | Most diff text sent in one pull request review; files beyond it are listed as not reviewed |
+| `prFetchBeforeReview` | `true` | Run `git fetch` before a pull request review |
+| `prShareDecisions` | `true` | Share the reviewer's decision through the git remote (git notes), so the developer sees it |
