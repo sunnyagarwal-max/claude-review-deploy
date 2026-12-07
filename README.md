@@ -87,6 +87,8 @@ The review panel has a chat (**💬 Ask Claude**). Like the review, Claude sees 
 - Paste a **requirement, user story or acceptance criteria** and ask whether the changes implement it. Claude follows the changed LWC/Aura UI, Apex, queries, triggers and metadata, and answers criterion by criterion (met, partly met, not met, or can't tell from the changes) with file and line references, plus gaps and edge cases.
 - Ask about the **functional impact**: what changes for users, which existing features or callers could be affected, and what could break. You can also ask which methods are unused or what to test in QA (there are buttons for these).
 
+**↻ New chat** (beside the chat title and under the input) removes the earlier questions and answers and starts again; review points and summaries already added to the report stay. Checking against a user story always starts a new chat, so a re-check isn't mixed with an earlier answer.
+
 When Claude finds problems, it lists them as **Suggested review points**. Click **＋ Add to report** to add one to the developer's report as your comment.
 
 Each answer also carries Claude's verdict on whether the functionality you're discussing will work with the changes: **✅ Will work**, **❌ Will break** or **❓ Can't tell**. When Claude thinks the changes **will break** it, the chat asks right away: *"Do you want to post the chat summary as a comment on this change?"* Expand **Comment the developer will see** to preview the summary Claude wrote for the developer: what breaks, where (file:line) and how to fix it. Then:

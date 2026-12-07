@@ -697,19 +697,20 @@ function showPanel(state) {
         await refreshStories(state, { only: Number(msg.idx) });
         break;
       case "checkAllStories":
-        if ((state.stories || []).length < 2) return;
+        if ((state.stories || []).length < 2 || chatJobs.has(state.id)) return;
+        newChat(state);
         return sendChat(state, checkAllStoriesQuestion(state.stories));
       case "checkStory": {
         const st = (state.stories || [])[Number(msg.idx)];
-        if (!st) return;
+        if (!st || chatJobs.has(state.id)) return;
+        newChat(state);
         return sendChat(state, checkStoryQuestion(st));
       }
       case "manageTrackers":
         await tracker.manage();
         break;
       case "chatClear":
-        if (chatJobs.has(state.id)) return;
-        state.chat = [];
+        if (!newChat(state)) return;
         break;
       case "chatAddPoint":
         if (!addChatPoint(state, Number(msg.msg), Number(msg.idx))) return;
@@ -874,6 +875,16 @@ async function sendChat(state, text) {
     saveState(state);
     postChat(state);
   }
+}
+
+/**
+ * Start the chat again: the earlier questions and answers are removed (review points and summaries
+ * already added to the report stay there, as comments). Not while Claude is answering.
+ */
+function newChat(state) {
+  if (chatJobs.has(state.id)) return false;
+  state.chat = [];
+  return true;
 }
 
 function stopChat(state) {
@@ -1322,8 +1333,8 @@ async function linkStory(state) {
     "Check This Story",
     ...(all > 1 ? [`Check All ${all} Stories`] : [])
   );
-  if (go === "Check This Story") sendChat(state, checkStoryQuestion(story));
-  else if (go && go.startsWith("Check All")) sendChat(state, checkAllStoriesQuestion(state.stories));
+  if (!go || !newChat(state)) return;
+  sendChat(state, go === "Check This Story" ? checkStoryQuestion(story) : checkAllStoriesQuestion(state.stories));
 }
 
 /** Read linked stories again (new comments, changed description). Keeps the old copy when it fails. */
@@ -1407,7 +1418,8 @@ function trackerStatusHtml() {
 function chatSectionHtml(s) {
   const job = chatJobs.get(s.id);
   return `
-  <h3 id="chat">💬 Ask Claude about this pull request</h3>
+  <div class="chat-head"><h3 id="chat">💬 Ask Claude about this pull request</h3>
+    <button class="small new-chat"${(s.chat || []).length && !job ? "" : " hidden"} title="Remove the earlier questions and answers and start again. Comments already added to the report stay.">↻ New chat</button></div>
   <p class="hint">Claude sees <b>only the changes in this pull request</b> (${esc(s.head)} → ${esc(s.base)}): the changed lines with a few unchanged lines around them, not the rest of the project. Paste a requirement to check whether the changes implement it, or ask about their functional impact. Review points Claude suggests can be added to the developer's report.</p>
   <div class="chips">${CHAT_STARTERS.map(([label, text]) => `<button class="chip" data-text="${esc(text)}">${esc(label)}</button>`).join("")}</div>
   <div id="chatLog">${chatLogHtml(s)}</div>
@@ -1415,7 +1427,7 @@ function chatSectionHtml(s) {
   <div class="chat-actions">
     <button class="primary" id="chatSend"${job ? " disabled" : ""}>Ask Claude</button>
     <button id="chatStop"${job ? "" : " hidden"}>■ Stop</button>
-    <button id="chatClear"${(s.chat || []).length && !job ? "" : " hidden"}>Clear chat</button>
+    <button class="new-chat"${(s.chat || []).length && !job ? "" : " hidden"} title="Remove the earlier questions and answers and start again. Comments already added to the report stay.">↻ New chat</button>
   </div>`;
 }
 
@@ -2075,6 +2087,8 @@ const STYLE = `
   .chat-actions { display: flex; gap: 6px; margin: 6px 0 12px; }
   .story .chat-actions { flex-wrap: wrap; align-items: center; margin: 4px 0 8px; }
   .tracker-row { flex-wrap: wrap; align-items: center; }
+  .chat-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .chat-head h3 { margin-bottom: 6px; }
   .all-stories { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 10px; }
   .tracker-status { font-size: .85em; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--vscode-panel-border, #d0d7de); overflow-wrap: anywhere; }
   .st-field { margin: 8px 0; } .st-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92em; }
@@ -2364,7 +2378,7 @@ function renderReviewPanel(webview, s, view = {}) {
   document.getElementById("chatSend").onclick = sendChat;
   chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); } });
   document.getElementById("chatStop").onclick = () => vscode.postMessage({ type: "chatStop" });
-  document.getElementById("chatClear").onclick = () => post({ type: "chatClear" });
+  document.querySelectorAll("button.new-chat").forEach((b) => (b.onclick = () => post({ type: "chatClear" })));
   document.getElementById("goChat").onclick = () => { document.getElementById("chat").scrollIntoView({ behavior: "smooth" }); chatInput.focus(); };
   document.addEventListener("click", (e) => {
     const chip = e.target.closest("button.chip");
@@ -2390,7 +2404,7 @@ function renderReviewPanel(webview, s, view = {}) {
     log.innerHTML = m.html;
     document.getElementById("chatSend").disabled = m.busy;
     document.getElementById("chatStop").hidden = !m.busy;
-    document.getElementById("chatClear").hidden = m.busy || !log.querySelector(".msg");
+    document.querySelectorAll("button.new-chat").forEach((b) => (b.hidden = m.busy || !log.querySelector(".msg")));
     const last = log.lastElementChild;
     if (last) last.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
