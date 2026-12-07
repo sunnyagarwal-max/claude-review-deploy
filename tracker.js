@@ -677,8 +677,17 @@ function storiesForPrompt(stories) {
     .join("\n\n");
 }
 
+/** Connected accounts and their project for this workspace, for display: [{ tracker, name, account, project }]. */
+function status() {
+  const acc = accounts();
+  const proj = projects();
+  return ["jira", "asana"]
+    .filter((t) => acc[t])
+    .map((t) => ({ tracker: t, name: NAMES[t], account: describe(t), project: proj[t] ? `${proj[t].name}${proj[t].key && proj[t].key !== proj[t].name ? ` (${proj[t].key})` : ""}` : "" }));
+}
+
 const storyLabel = (s) => `${s.key ? `${s.key} ` : ""}${s.title}`;
 
 module.exports = {
-  init, manage, connect, disconnect, connected, pickStory, fetchStory, storiesForPrompt, storyLabel, suggestedKeys, parseRef, normalizeJiraUrl, NAMES
+  init, manage, connect, disconnect, connected, status, pickStory, fetchStory, storiesForPrompt, storyLabel, suggestedKeys, parseRef, normalizeJiraUrl, NAMES
 };

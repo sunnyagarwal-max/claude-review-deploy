@@ -1293,7 +1293,12 @@ const CHAT_STARTERS = [
 async function linkStory(state) {
   const hints = [state.head, ...(state.commits || []).map((c) => c.subject)];
   const ref = await tracker.pickStory(hints);
-  if (!ref) return;
+  if (!ref) {
+    // An account or project may have been set up before the reviewer cancelled: show it.
+    const open = panels.get(state.id);
+    if (open) open.render({ anchor: "stories" });
+    return;
+  }
   let story;
   try {
     story = await vscode.window.withProgress(
@@ -1370,7 +1375,21 @@ function storiesHtml(s) {
   <h3 id="stories">📋 User stories</h3>
   <p class="hint">Link the Jira or Asana story this pull request implements. Claude then checks the changes against its description, acceptance criteria, subtasks and comments (comments often change the requirement). Stories stay linked for re-reviews and are read again then.</p>
   ${cards}
-  <div class="chat-actions"><button id="linkStory">＋ Link user story</button><button id="manageTrackers" class="small" title="Connect Jira or Asana, change the project or disconnect">⚙ Jira / Asana</button></div>`;
+  <div class="chat-actions tracker-row"><button id="linkStory">＋ Link user story</button><button id="manageTrackers" class="small" title="Connect Jira or Asana, change the project or disconnect">⚙ Jira / Asana</button>
+    ${trackerStatusHtml()}</div>`;
+}
+
+/** The connected Jira / Asana accounts and their project, shown beside the buttons. */
+function trackerStatusHtml() {
+  const list = tracker.status();
+  if (!list.length) return `<span class="hint">No Jira or Asana account connected yet.</span>`;
+  return list
+    .map((x) => {
+      const project = x.project ? `project <b>${esc(x.project)}</b>` : `<i>no project chosen</i>`;
+      const tip = `${x.name}: ${x.account}${x.project ? ` · project ${x.project}` : ""}`;
+      return `<span class="tracker-status" title="${esc(tip)}"><b>${esc(x.name)}</b> · ${esc(x.account)} · ${project}</span>`;
+    })
+    .join("");
 }
 
 function chatSectionHtml(s) {
@@ -2043,6 +2062,8 @@ const STYLE = `
   .point { margin: 6px 0; } .point-text { white-space: pre-wrap; margin: 2px 0 4px; font-size: 12px; }
   .chat-actions { display: flex; gap: 6px; margin: 6px 0 12px; }
   .story .chat-actions { flex-wrap: wrap; align-items: center; margin: 4px 0 8px; }
+  .tracker-row { flex-wrap: wrap; align-items: center; }
+  .tracker-status { font-size: .85em; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--vscode-panel-border, #d0d7de); overflow-wrap: anywhere; }
   .st-field { margin: 8px 0; } .st-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92em; }
   .st-comment { border-left: 3px solid var(--vscode-panel-border, #d0d7de); padding: 2px 8px; margin: 6px 0; }
   ul.st-subs { list-style: none; padding-left: 4px; margin: 4px 0; }

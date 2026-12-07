@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-- **User stories from Jira or Asana**: link the story a pull request implements, from Jira Cloud, Jira Server / Data Center or Asana, and pick the project it's in. Claude checks the changes against the story's description, acceptance criteria, subtasks and comments, criterion by criterion, and treats later comments as changes to the requirement. Jira keys in the branch name and commits are suggested. Stories stay linked for re-reviews and are read again then, and reports link to them. Tokens are kept in your OS keychain. New command: **Connect Jira or Asana**.
+- **User stories from Jira or Asana**: link the story a pull request implements, from Jira Cloud, Jira Server / Data Center or Asana, and pick the project it's in. Claude checks the changes against the story's description, acceptance criteria, subtasks and comments, criterion by criterion, and treats later comments as changes to the requirement. Jira keys in the branch name and commits are suggested. Stories stay linked for re-reviews and are read again then, and reports link to them. Tokens are kept in your OS keychain. The panel shows the connected Jira / Asana account and its project beside the **Link user story** button. New command: **Connect Jira or Asana**.
 
 ## 0.2.1
 

@@ -106,7 +106,7 @@ Link the user story a pull request implements, and Claude checks the changes aga
    - **Asana:** a personal access token (Asana → Settings → Apps → Developer apps), then the workspace.
 
    Tokens are kept in your OS keychain (VS Code secret storage), never in settings or the project.
-2. Choose the **project** your stories are in. It's remembered for this workspace; change it with **Change project…** in the story list or **⚙ Jira / Asana**.
+2. Choose the **project** your stories are in. It's remembered for this workspace, and the connected account and project are shown beside the **Link user story** button; change it with **Change project…** in the story list or **⚙ Jira / Asana**.
 3. Pick the story: search by title, type a key (`ACC-42` or just `42`) or paste a Jira or Asana link. Jira keys in the branch name or commit messages (e.g. `feature/ACC-42-account-list`) are suggested first.
 4. The story's description, acceptance criteria (Jira fields such as *Acceptance Criteria* or *Definition of Done*, Asana custom fields), subtasks and comments are shown in the panel. Click **✔ Check the changes against this story**. Claude answers criterion by criterion (✅ met, ⚠️ partly met, ❌ not met, ❓ can't tell from the changes), marks requirements that come from a comment, and lists what the changes don't cover. As with any chat answer, you can add its review points to the report or post the summary on the pull request.
 
