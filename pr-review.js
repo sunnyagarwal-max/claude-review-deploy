@@ -60,6 +60,7 @@ function register(context, helpers) {
   );
   setOpenContext();
   initDecisionStatus(context);
+  initBranchStatus(context);
   tracker.init(context);
   context.subscriptions.push(vscode.commands.registerCommand("reviewDeploy.manageTrackers", () => tracker.manage()));
 }
@@ -153,11 +154,21 @@ function revealLine(editor, l) {
 
 // --- Starting a review ----------------------------------------------------------
 
+/** The last source/target branches picked in this workspace: { head, base, pr? }. */
 function remembered() {
   return ctx.workspaceState.get(BRANCH_KEY) || {};
 }
 
-async function pickBranch(branches, title, placeHolder, preferred, guess, exclude) {
+async function remember(value) {
+  await ctx.workspaceState.update(BRANCH_KEY, value);
+  updateBranchStatus();
+}
+
+/**
+ * Picks a branch. `top` items (e.g. "last used source → target") are listed first; picking one
+ * returns the item itself instead of a branch name.
+ */
+async function pickBranch(branches, title, placeHolder, preferred, guess, exclude, top = []) {
   const order = (b) => (b.name === preferred ? 0 : guess.test(b.name) ? 1 : 2);
   const items = branches
     .filter((b) => b.name !== exclude)
@@ -168,8 +179,126 @@ async function pickBranch(branches, title, placeHolder, preferred, guess, exclud
       detail: b.subject,
       name: b.name
     }));
-  const pick = await vscode.window.showQuickPick(items, { title, placeHolder, matchOnDetail: true, ignoreFocusOut: true });
-  return pick && pick.name;
+  const all = top.length ? [...top, { label: "Branches", kind: vscode.QuickPickItemKind.Separator }, ...items] : items;
+  // The default branch is typed in the input box (and selected), so Enter takes it; clear the text to see every branch.
+  const def = items.find((i) => i.name === preferred && preferred !== exclude);
+  const pick = await new Promise((resolve) => {
+    const qp = vscode.window.createQuickPick();
+    qp.title = title;
+    qp.placeholder = placeHolder;
+    qp.matchOnDetail = true;
+    qp.ignoreFocusOut = true;
+    qp.items = all;
+    if (def) {
+      qp.value = def.name;
+      qp.activeItems = [def];
+    }
+    let done = false;
+    qp.onDidAccept(() => {
+      const sel = qp.selectedItems[0] || qp.activeItems[0];
+      if (!sel) return;
+      done = true;
+      resolve(sel);
+      qp.hide();
+    });
+    qp.onDidHide(() => {
+      if (!done) resolve(undefined);
+      qp.dispose();
+    });
+    qp.show();
+  });
+  if (!pick) return undefined;
+  return pick.pair ? pick : pick.name;
+}
+
+// --- Source → target in the status bar ---------------------------------------------
+
+let branchStatusItem;
+
+/** Always-visible status bar item with the last source → target branches (or the configured defaults). */
+function initBranchStatus(context) {
+  branchStatusItem = vscode.window.createStatusBarItem("reviewDeploy.prBranches", vscode.StatusBarAlignment.Left, 49);
+  branchStatusItem.name = "Pull Request Source → Target";
+  branchStatusItem.command = "reviewDeploy.reviewPullRequest";
+  context.subscriptions.push(
+    branchStatusItem,
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("reviewDeploy.prTargetBranch") || e.affectsConfiguration("reviewDeploy.prSourceBranch")) updateBranchStatus();
+    })
+  );
+  updateBranchStatus();
+}
+
+function updateBranchStatus() {
+  if (!branchStatusItem) return;
+  const c = H.cfg();
+  const last = remembered();
+  const head = last.head || c.get("prSourceBranch") || "";
+  const base = last.base || c.get("prTargetBranch") || "";
+  const prTag = last.pr && last.pr.number && last.head === head && last.base === base ? ` #${last.pr.number}` : "";
+  branchStatusItem.text = head || base
+    ? `$(git-pull-request) ${head || "?"} → ${base || "?"}${prTag}`
+    : "$(git-pull-request) Review PR";
+  const tip = new vscode.MarkdownString();
+  if (head || base) {
+    tip.appendMarkdown(`**Pull request review** ${last.head || last.base ? "(last selected)" : "(default from settings)"}\n\n`);
+    tip.appendMarkdown(`- Source: \`${head || "not picked yet"}\`\n- Target: \`${base || "not picked yet"}\`\n`);
+    if (prTag) tip.appendText(`\nGitHub pull request #${last.pr.number}${last.pr.title ? `: ${last.pr.title}` : ""}\n`);
+  }
+  tip.appendMarkdown("\n\nClick to review a pull request with Claude.");
+  branchStatusItem.tooltip = tip;
+  branchStatusItem.show();
+}
+
+// --- Which GitHub pull request ------------------------------------------------------
+
+/**
+ * The GitHub pull request(s) from head into base, looked up when the user is already signed in to
+ * GitHub (never asks to sign in here). Only open pull requests are offered; when there's more than one,
+ * asks which one this review is for.
+ * Returns the pull request ({ host, owner, repo, number, url, title, state }), null (none / unknown)
+ * or undefined (cancelled).
+ */
+async function pickGithubPr(repo, base, head) {
+  let gh, token, list;
+  try {
+    const url = await pr.remoteUrl(repo, await pr.remoteFor(repo, head));
+    gh = github.parseRemote(url);
+    if (!gh) return null;
+    const auth = await github.session(gh.host, { silent: true });
+    if (!auth) return null;
+    token = auth.accessToken;
+    const h = await pr.shortBranch(repo, head);
+    const b = await pr.shortBranch(repo, base);
+    list = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Looking for GitHub pull requests ${h} → ${b}…` },
+      () => github.listOpenPullRequests(gh, token, h, b)
+    );
+  } catch {
+    return null; // GitHub not reachable: the pull request is asked for later, when something is posted on it
+  }
+  const toPr = (p) => ({ host: gh.host, owner: gh.owner, repo: gh.repo, number: p.number, url: p.html_url, title: p.title, state: p.state });
+  if (!list.length) return null;
+  if (list.length === 1) return toPr(list[0]);
+  const last = remembered().pr;
+  const items = list.map((p, i) => ({
+    label: `$(git-pull-request) #${p.number} ${p.title}`,
+    description: [
+      p.user && p.user.login,
+      `updated ${new Date(p.updated_at).toLocaleDateString()}`,
+      last && last.number === p.number ? "last used" : i === 0 ? "most recently updated" : ""
+    ].filter(Boolean).join(" · "),
+    pr: toPr(p)
+  }));
+  items.push({ label: "$(circle-slash) None of these", description: "decide later, when something is posted on GitHub", none: true });
+  const pick = await vscode.window.showQuickPick(items, {
+    title: `${list.length} open pull requests from ${head} into ${base}. Which one is this review for?`,
+    placeHolder: "Comments and the report are posted on the pull request you pick",
+    matchOnDescription: true,
+    ignoreFocusOut: true
+  });
+  if (!pick) return undefined;
+  return pick.none ? null : pick.pr;
 }
 
 /**
@@ -211,24 +340,54 @@ async function startPrReview(opts = {}) {
     }
     if (branches.length < 2) return vscode.window.showErrorMessage("The repository needs at least two branches to compare.");
     const last = remembered();
-    head = await pickBranch(
+    const names = new Set(branches.map((b) => b.name));
+    const lastHead = last.head || c.get("prSourceBranch");
+    const lastBase = last.base || c.get("prTargetBranch");
+    // The last source → target pair (or the configured defaults) is offered first, so it's one click.
+    const top = lastHead && lastBase && lastHead !== lastBase && names.has(lastHead) && names.has(lastBase)
+      ? [{
+          label: `$(history) ${lastHead} → ${lastBase}`,
+          description: `${last.head ? "last selected" : "default"} source → target${last.pr && last.head === lastHead && last.base === lastBase ? ` · PR #${last.pr.number}` : ""}`,
+          detail: "Review the same source and target branches again",
+          pair: true, head: lastHead, base: lastBase
+        }]
+      : [];
+    const first = await pickBranch(
       branches,
       "Pull request 1/2 · SOURCE branch: where the developer pushed the changes to review",
       "Pick the source branch, e.g. dev, origin/dev or feature/opportunity-sync (type to filter)",
-      last.head || c.get("prSourceBranch"),
-      /(^|\/)(dev|develop|development|feature\/.*)$/i
+      lastHead,
+      /(^|\/)(dev|develop|development|feature\/.*)$/i,
+      undefined,
+      top
     );
-    if (!head) return;
-    base = await pickBranch(
-      branches,
-      `Pull request 2/2 · TARGET branch: where ${head} will be merged`,
-      "Pick the target branch, e.g. qa, origin/qa or uat (type to filter). Only changes not yet in it are reviewed.",
-      last.base || c.get("prTargetBranch"),
-      /(^|\/)(qa|uat|test|staging|release.*)$/i,
-      head
-    );
-    if (!base) return;
-    ctx.workspaceState.update(BRANCH_KEY, { base, head });
+    if (!first) return;
+    if (first.pair) {
+      head = first.head;
+      base = first.base;
+    } else {
+      head = first;
+      base = await pickBranch(
+        branches,
+        `Pull request 2/2 · TARGET branch: where ${head} will be merged`,
+        "Pick the target branch, e.g. qa, origin/qa or uat (type to filter). Only changes not yet in it are reviewed.",
+        lastBase,
+        /(^|\/)(qa|uat|test|staging|release.*)$/i,
+        head
+      );
+      if (!base) return;
+    }
+    const samePair = last.head === head && last.base === base;
+    await remember({ base, head, pr: samePair ? last.pr : undefined });
+  }
+
+  // Several pull requests can go from the same source into the same target over time (or at once
+  // from forks): ask which one this review is for. A re-review keeps the pull request it had.
+  let githubPr = opts.previous && opts.previous.githubPr;
+  if (!githubPr) {
+    githubPr = await pickGithubPr(repo, base, head);
+    if (githubPr === undefined) return;
+    if (githubPr) await remember({ ...remembered(), base, head, pr: pick(githubPr, ["number", "url", "title"]) });
   }
 
   let info;
@@ -281,7 +440,7 @@ async function startPrReview(opts = {}) {
   // linked when it touched the same files and the reviewer says it's the same pull request.
   let previous = opts.previous || null;
   if (!previous) {
-    previous = await askLinkEarlier(repo, base, head, author, changes);
+    previous = await askLinkEarlier(repo, base, head, author, changes, githubPr);
     if (previous === undefined) return;
   }
   const id = previous ? previous.id : `${repo}|${base}|${head}|${author ? author.email : "*"}|${Date.now()}`;
@@ -312,7 +471,7 @@ async function startPrReview(opts = {}) {
   }
   if (!review) return;
 
-  const state = buildState({ root, repo, info, author, changes, review, rules, instructions, previous, id });
+  const state = buildState({ root, repo, info, author, changes, review, rules, instructions, previous, id, githubPr });
   if (state.stories.length) await refreshStories(state, { quiet: true });
   saveState(state);
   showPanel(state);
@@ -322,13 +481,46 @@ async function startPrReview(opts = {}) {
  * The latest saved review of the same branches whose files overlap this pull request's changes, if
  * the reviewer says it's the same pull request. Returns the review, null (start fresh) or undefined (cancelled).
  */
-async function askLinkEarlier(repo, base, head, author, changes) {
+async function askLinkEarlier(repo, base, head, author, changes, githubPr) {
+  const samePr = (s) =>
+    s.githubPr && s.githubPr.number === githubPr.number && s.githubPr.owner === githubPr.owner && s.githubPr.repo === githubPr.repo;
+  const latest = (list) => list.sort((a, b) => String(b.s.reviewedAt).localeCompare(String(a.s.reviewedAt)))[0];
+  const ofBranches = Object.values(allSaved())
+    .filter((s) => s.repo === repo && s.base === base && s.head === head && (s.author ? s.author.email : "") === (author ? author.email : ""));
+
+  // A GitHub pull request was picked: only earlier reviews of that same pull request are offered,
+  // never reviews of other pull requests between the same branches.
+  if (githubPr) {
+    const earlier = latest(ofBranches.filter(samePr).map((s) => ({ s })));
+    if (!earlier) return null;
+    const s = earlier.s;
+    const pick = await vscode.window.showQuickPick(
+      [
+        {
+          label: "$(history) Continue the last review of this pull request",
+          description: `round ${(s.round || 1) + 1} · recommended`,
+          detail: `Also check whether the ${reportItems(s).length} item(s) from ${new Date(s.reviewedAt).toLocaleString()} (round ${s.round || 1}) were fixed.`
+        },
+        {
+          label: "$(add) New review",
+          description: "start over",
+          detail: "Review the changes from scratch. The last review stays saved as it is.",
+          fresh: true
+        }
+      ],
+      {
+        title: `Pull request #${githubPr.number} (${head} → ${base}) was reviewed before. Continue that review or start a new one?`,
+        ignoreFocusOut: true
+      }
+    );
+    if (!pick) return undefined;
+    return pick.fresh ? null : s;
+  }
+
   const paths = new Set(changes.files.map((f) => f.path));
-  const earlier = Object.values(allSaved())
-    .filter((s) => s.repo === repo && s.base === base && s.head === head && (s.author ? s.author.email : "") === (author ? author.email : ""))
+  const earlier = latest(ofBranches
     .map((s) => ({ s, shared: (s.files || []).filter((f) => paths.has(f.path)).map((f) => f.path) }))
-    .filter((x) => x.shared.length)
-    .sort((a, b) => String(b.s.reviewedAt).localeCompare(String(a.s.reviewedAt)))[0];
+    .filter((x) => x.shared.length));
   if (!earlier) return null;
   const s = earlier.s;
   const names = earlier.shared.map((p) => path.basename(p));
@@ -355,7 +547,7 @@ async function askLinkEarlier(repo, base, head, author, changes) {
   return pick.fresh ? null : s;
 }
 
-function buildState({ root, repo, info, author, changes, review, rules, instructions, previous, id }) {
+function buildState({ root, repo, info, author, changes, review, rules, instructions, previous, id, githubPr }) {
   const rejectedKeys = new Set(previous ? previous.findings.filter((f) => f.excluded).map(core.findingKey) : []);
   const fileByPath = new Map(changes.files.map((f) => [f.path, f]));
   let n = 1;
@@ -440,6 +632,8 @@ function buildState({ root, repo, info, author, changes, review, rules, instruct
     chat: [],
     // User stories linked from Jira or Asana (with their comments), kept for the next review round.
     stories: previous ? previous.stories || [] : [],
+    // The GitHub pull request picked for this review (comments and the report are posted on it).
+    githubPr: githubPr || (previous && previous.githubPr) || undefined,
     round: previous ? (previous.round || 1) + 1 : 1
   };
 }
@@ -597,6 +791,9 @@ function buildReport(state) {
     items,
     excludedCount: state.findings.filter((f) => f.excluded).length,
     stories: (state.stories || []).map((x) => pick(x, ["tracker", "key", "id", "title", "url", "status"])),
+    githubPr: state.githubPr ? pick(state.githubPr, ["number", "url", "title", "state"]) : undefined,
+    // Chat summaries the reviewer added, with the questions each one covers.
+    chatSummaries: (state.chatSummaries || []).filter((x) => String(x.text || "").trim()).map((x) => pick(x, ["title", "text", "questions"])),
     followUp: state.followUp || [],
     carriedFollowUp: Boolean(state.carriedFollowUp),
     files: state.files.map((f) => pick(f, ["path", "oldPath", "status", "additions", "deletions", "reviewed", "reason"])),
@@ -714,6 +911,19 @@ function showPanel(state) {
         break;
       case "chatAddPoint":
         if (!addChatPoint(state, Number(msg.msg), Number(msg.idx))) return;
+        break;
+      case "chatSummaryAdd":
+        return addChatSummary(state);
+      case "chatSummaryEdit": {
+        const cs = (state.chatSummaries || []).find((x) => x.id === Number(msg.id));
+        if (!cs) return;
+        if (msg.field === "title") cs.title = String(msg.value || "");
+        else cs.text = String(msg.value || "");
+        saveState(state);
+        return; // typing: no re-render
+      }
+      case "chatSummaryRemove":
+        state.chatSummaries = (state.chatSummaries || []).filter((x) => x.id !== Number(msg.id));
         break;
       case "postToPr": {
         const cm = state.comments.find((x) => x.id === Number(msg.id));
@@ -904,6 +1114,86 @@ function addChatPoint(state, msgId, idx) {
   state.comments.push(newComment(state, p.file || "", Math.max(0, Number(p.line) || 0), p.severity, p.title, `${p.text}\n\n(From the Claude chat)`));
   p.added = true;
   return true;
+}
+
+// --- Chat summaries in the report ---------------------------------------------------
+
+const summaryJobs = new Set(); // review ids with a chat summary being written
+
+/** The chat's question/answer pairs: one per answer, with the question just before it. */
+function chatExchanges(state) {
+  const out = [];
+  let question = null;
+  for (const m of state.chat || []) {
+    if (m.role === "user") question = m;
+    else if (!m.error && question) out.push({ id: m.id, question: question.text, answer: m.text || "", status: (m.functionality || {}).status || "not_assessed", at: m.at });
+  }
+  return out;
+}
+
+const VERDICT_TEXT = { works: "✅ Will work", breaks: "❌ Will break", unclear: "❓ Can't tell" };
+
+/**
+ * The reviewer picks which questions and answers of the chat go into the report; Claude writes one
+ * summary of them, which goes into the developer's report (and the PR comment) as "Chat summary".
+ */
+async function addChatSummary(state) {
+  if (summaryJobs.has(state.id) || chatJobs.has(state.id)) return;
+  const list = chatExchanges(state);
+  if (!list.length) return vscode.window.showInformationMessage("Ask Claude something in the chat first: the summary is made from its answers.");
+  const picks = await vscode.window.showQuickPick(
+    list.map((x, i) => ({
+      label: `${i + 1}. ${cut(x.question.replace(/\s+/g, " "), 90)}`,
+      description: [VERDICT_TEXT[x.status], new Date(x.at).toLocaleTimeString()].filter(Boolean).join(" · "),
+      detail: cut(x.answer.replace(/\s+/g, " "), 160),
+      picked: true,
+      x
+    })),
+    {
+      title: "Chat summary for the report: which questions and answers should it cover?",
+      placeHolder: "Untick the ones to leave out, then press Enter",
+      canPickMany: true,
+      matchOnDetail: true,
+      ignoreFocusOut: true
+    }
+  );
+  if (!picks || !picks.length) return;
+  const chosen = picks.map((p) => p.x);
+  summaryJobs.add(state.id);
+  postChat(state);
+  let out;
+  try {
+    const settings = H.chatSettings ? H.chatSettings() : H.reviewSettings();
+    out = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Claude is summarising ${chosen.length} chat answer(s) for the report…`, cancellable: true },
+      (progress, token) => pr.summarizePrChat(
+        state,
+        chosen.map((x) => ({ question: x.question, answer: x.answer, verdict: VERDICT_TEXT[x.status] || "" })),
+        { ...settings, onCancel: (fn) => token.onCancellationRequested(fn) }
+      )
+    );
+  } catch (err) {
+    if (!(err instanceof core.CancelledError)) H.handleError(err);
+    return;
+  } finally {
+    summaryJobs.delete(state.id);
+    postChat(state);
+  }
+  if (!out) return;
+  state.chatSummaries = state.chatSummaries || [];
+  const id = state.chatSummaries.reduce((n, x) => Math.max(n, x.id || 0), 0) + 1;
+  state.chatSummaries.push({
+    id,
+    title: String(out.title || "").trim() || "Claude chat summary",
+    text: String(out.summary || "").trim(),
+    questions: chosen.map((x) => ({ text: cut(x.question.replace(/\s+/g, " "), 300), status: x.status })),
+    by: core.currentUser(state.root),
+    at: new Date().toISOString()
+  });
+  saveState(state);
+  const open = panels.get(state.id);
+  if (open) open.render({ anchor: `chat-summary-${id}` });
+  vscode.window.showInformationMessage(`Chat summary added to the report (${chosen.length} question(s)). You can edit or remove it in the panel.`);
 }
 
 const VERDICTS = ["works", "breaks", "unclear", "not_assessed"];
@@ -1291,7 +1581,14 @@ function chatLogHtml(s) {
     })
     .join("");
   const busy = job ? `<div class="msg claude busy"><span class="spinner"></span> ${esc(job.status)}</div>` : "";
-  return msgs || busy ? msgs + busy : `<p class="hint">No questions yet.</p>`;
+  const n = chatExchanges(s).length;
+  const writing = summaryJobs.has(s.id);
+  const addSummary = n && !job
+    ? `<div class="chat-summary-add">${writing
+        ? `<span class="spinner"></span> Claude is writing the chat summary for the report…`
+        : `<button class="small add-chat-summary" title="Pick which questions and answers to include; Claude summarises them into the developer's report">📝 Add chat summary to report</button> <span class="hint">choose which of the ${n} answer(s) to include</span>`}</div>`
+    : "";
+  return msgs || busy ? msgs + busy + addSummary : `<p class="hint">No questions yet.</p>`;
 }
 
 const CHAT_STARTERS = [
@@ -1428,7 +1725,23 @@ function chatSectionHtml(s) {
     <button class="primary" id="chatSend"${job ? " disabled" : ""}>Ask Claude</button>
     <button id="chatStop"${job ? "" : " hidden"}>■ Stop</button>
     <button class="new-chat"${(s.chat || []).length && !job ? "" : " hidden"} title="Remove the earlier questions and answers and start again. Comments already added to the report stay.">↻ New chat</button>
-  </div>`;
+  </div>
+  ${chatSummariesHtml(s)}`;
+}
+
+/** The chat summaries added to the report: editable, and removable. They stay when a new chat starts. */
+function chatSummariesHtml(s) {
+  const list = s.chatSummaries || [];
+  if (!list.length) return "";
+  return `<h4>📝 Chat summaries in the report (${list.length})</h4>
+  <p class="hint">The developer sees these in the report under "Chat summary". Edit the text if needed. They stay when you start a new chat.</p>
+  ${list.map((cs) => `<div class="chat-summary" id="chat-summary-${cs.id}">
+    <div class="row"><input type="text" class="cs-title" data-id="${cs.id}" value="${esc(cs.title)}" title="Title"></div>
+    <textarea class="cs-text" data-id="${cs.id}" rows="${Math.min(14, Math.max(4, String(cs.text).split("\n").length + 1))}">${esc(cs.text)}</textarea>
+    <details class="hint"><summary>Covers ${cs.questions.length} question(s) · added ${esc(new Date(cs.at).toLocaleString())}</summary>
+      <ol>${cs.questions.map((q) => `<li>${esc(q.text)}${VERDICT_TEXT[q.status] ? ` <span class="verdict ${esc(q.status)}">${VERDICT_TEXT[q.status]}</span>` : ""}</li>`).join("")}</ol></details>
+    <button class="small del-chat-summary" data-id="${cs.id}">🗑 Remove from report</button>
+  </div>`).join("")}`;
 }
 
 /** Methods the PR adds or removes, and whether anything uses them (from git grep). */
@@ -1987,6 +2300,7 @@ function prHeaderHtml(s) {
   const dev = s.developer || s.author;
   return `<div class="pr-head">
     <div class="branches"><span class="br">${esc(s.head)}</span> → <span class="br">${esc(s.base)}</span>
+      ${s.githubPr && s.githubPr.number ? `<a href="${esc(s.githubPr.url)}" class="ext" data-url="${esc(s.githubPr.url)}" title="${esc(s.githubPr.title || "")}">PR #${Number(s.githubPr.number)}${s.githubPr.state && s.githubPr.state !== "open" ? ` (${esc(s.githubPr.state)})` : ""}</a>` : ""}
       <span class="meta">${esc(short(s.headSha))} vs ${esc(short(s.baseSha))}${(s.round || 1) > 1 ? ` · review round ${s.round}` : ""}</span></div>
     <div class="meta">${(s.commits || []).length} commit(s) · ${files.length} file(s) reviewed · <span class="plus">+${adds}</span> <span class="minus">−${dels}</span> ·
       ${dev ? `changes by <b>${esc(dev.name)}</b> &lt;${esc(dev.email)}&gt;` : `changes by ${esc((s.authors || []).map((a) => a.name).join(", ") || "unknown")}`}</div>
@@ -2102,6 +2416,13 @@ const STYLE = `
   .post-summary.done { border-top-color: #3fb950; color: #3fb950; font-size: 12px; }
   .post-summary.skipped, .post-summary.optional { border-top-color: var(--vscode-panel-border, #d0d7de); }
   .post-summary.optional { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; justify-content: space-between; }
+  .chat-summary-add { margin: 8px 0; padding: 6px 0; border-top: 1px dashed var(--vscode-panel-border, #d0d7de); }
+  .chat-summary { border: 1px solid var(--vscode-panel-border, #d0d7de); border-left: 3px solid #58a6ff; border-radius: 4px; padding: 8px; margin: 8px 0; }
+  .chat-summary input.cs-title { width: 100%; font-weight: 600; box-sizing: border-box; }
+  .chat-summary textarea.cs-text { width: 100%; box-sizing: border-box; margin: 6px 0; }
+  .chat-summary ol, .chat-summary-report ol { margin: 4px 0; padding-left: 20px; }
+  .chat-summary-report { border-left: 3px solid #58a6ff; padding: 2px 10px; margin: 8px 0; }
+  .chat-summary-report h4 { margin: 6px 0; }
   .small-link { font-size: .82em; margin-right: 6px; color: #3fb950; }
   .summary-preview { font-size: 12px; margin: 4px 0; } .summary-preview > summary { cursor: pointer; }
   .spinner { display: inline-block; width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -1px; }
@@ -2163,6 +2484,7 @@ function renderReport(r, { mode, webview, done } = {}) {
   ${dev ? `<div class="progress" id="progress">${doneCount} of ${r.items.length} done</div>` : ""}
   <h3>To change (${r.items.length})</h3>
   ${items || "<p>Nothing to change. 🎉</p>"}
+  ${reportChatSummariesHtml(r)}
   ${followUpHtml(r.followUp, dev, r.carriedFollowUp)}
   <h3>Files changed</h3>${filesHtml(r, false)}
   ${r.instructions ? `<p class="meta"><b>Review instructions:</b> ${esc(r.instructions)}</p>` : ""}
@@ -2184,6 +2506,15 @@ function renderReport(r, { mode, webview, done } = {}) {
   });`
     : "";
   return page(`PR review: ${r.head} → ${r.base}`, body, { webview, nonce, script, cls: dev ? "" : "export" });
+}
+
+function reportChatSummariesHtml(r) {
+  const list = r.chatSummaries || [];
+  if (!list.length) return "";
+  return `<h3>Chat summary</h3>
+  <p class="hint">What the reviewer checked with Claude about these changes.</p>
+  ${list.map((cs) => `<div class="chat-summary-report"><h4>💬 ${esc(cs.title)}</h4><div class="md">${mdToHtml(cs.text)}</div>
+    ${(cs.questions || []).length ? `<details class="hint"><summary>Questions covered (${cs.questions.length})</summary><ol>${cs.questions.map((q) => `<li>${esc(q.text)}${VERDICT_TEXT[q.status] ? ` — ${VERDICT_TEXT[q.status]}` : ""}</li>`).join("")}</ol></details>` : ""}</div>`).join("")}`;
 }
 
 function renderMarkdown(r, { forPr = false } = {}) {
@@ -2226,6 +2557,15 @@ function renderMarkdown(r, { forPr = false } = {}) {
       out.push(H.fenced(rows.map((l) => `${{ del: "-", add: "+", ctx: " " }[l.type]} ${l.text}`).join("\n"), it.file, "diff"), "");
     } else if (it.suggestedCode) out.push(H.fenced(it.suggestedCode, it.file), "");
   });
+  if ((r.chatSummaries || []).length) {
+    out.push("## Chat summary", "");
+    r.chatSummaries.forEach((cs) => {
+      out.push(`### 💬 ${one(cs.title)}`, "", cs.text, "");
+      if ((cs.questions || []).length) {
+        out.push("<details><summary>Questions covered</summary>", "", ...cs.questions.map((q, i) => `${i + 1}. ${one(q.text)}${VERDICT_TEXT[q.status] ? ` — ${VERDICT_TEXT[q.status]}` : ""}`), "", "</details>", "");
+      }
+    });
+  }
   if (r.followUp.length) {
     const nf = r.followUp.filter((p) => p.status === "not_fixed").length;
     out.push(`## Follow-up on the previous review (${r.followUp.filter((p) => p.status === "fixed").length}/${r.followUp.length} fixed)`, "");
@@ -2378,6 +2718,8 @@ function renderReviewPanel(webview, s, view = {}) {
   document.getElementById("chatSend").onclick = sendChat;
   chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); } });
   document.getElementById("chatStop").onclick = () => vscode.postMessage({ type: "chatStop" });
+  document.querySelectorAll("textarea.cs-text").forEach((t) => t.addEventListener("input", debounce(() => vscode.postMessage({ type: "chatSummaryEdit", id: Number(t.dataset.id), field: "text", value: t.value }))));
+  document.querySelectorAll("input.cs-title").forEach((t) => t.addEventListener("input", debounce(() => vscode.postMessage({ type: "chatSummaryEdit", id: Number(t.dataset.id), field: "title", value: t.value }))));
   document.querySelectorAll("button.new-chat").forEach((b) => (b.onclick = () => post({ type: "chatClear" })));
   document.getElementById("goChat").onclick = () => { document.getElementById("chat").scrollIntoView({ behavior: "smooth" }); chatInput.focus(); };
   document.addEventListener("click", (e) => {
@@ -2385,6 +2727,9 @@ function renderReviewPanel(webview, s, view = {}) {
     if (chip) { chatInput.value = chip.dataset.text; keepDraft(); chatInput.focus(); const i = chatInput.value.indexOf("<paste"); if (i >= 0) chatInput.setSelectionRange(i, chatInput.value.indexOf(">", i) + 1); return; }
     const add = e.target.closest("button.add-point");
     if (add) return post({ type: "chatAddPoint", msg: Number(add.dataset.msg), idx: Number(add.dataset.idx) });
+    if (e.target.closest("button.add-chat-summary")) return vscode.postMessage({ type: "chatSummaryAdd" });
+    const delCs = e.target.closest("button.del-chat-summary");
+    if (delCs) return post({ type: "chatSummaryRemove", id: Number(delCs.dataset.id) });
     const yes = e.target.closest("button.post-yes");
     if (yes) { yes.disabled = true; return post({ type: "chatPostSummary", msg: Number(yes.dataset.msg) }); }
     const no = e.target.closest("button.post-no");

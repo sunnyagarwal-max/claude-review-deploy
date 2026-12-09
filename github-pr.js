@@ -22,11 +22,14 @@ const isDotCom = (host) => host === "github.com";
 const apiBase = (host) => (isDotCom(host) ? "https://api.github.com" : `https://${host}/api/v3`);
 const webBase = (host) => `https://${host}`;
 
-/** A GitHub sign-in session; asks the user to sign in when needed. Returns null when they decline. */
-async function session(host) {
+/**
+ * A GitHub sign-in session; asks the user to sign in when needed. Returns null when they decline.
+ * With { silent: true } it never asks: null when the user isn't signed in already.
+ */
+async function session(host, { silent = false } = {}) {
   const provider = isDotCom(host) ? "github" : "github-enterprise";
   try {
-    return await vscode.authentication.getSession(provider, ["repo"], { createIfNone: true });
+    return await vscode.authentication.getSession(provider, ["repo"], silent ? { silent: true } : { createIfNone: true });
   } catch {
     return null;
   }
@@ -72,6 +75,11 @@ async function findPullRequests(gh, token, head, base) {
   const open = await api(gh, token, "GET", q("open"));
   if (open.length) return open;
   return api(gh, token, "GET", q("all"));
+}
+
+/** The open pull requests from branch head into branch base, newest first. */
+async function listOpenPullRequests(gh, token, head, base) {
+  return (await api(gh, token, "GET", `/repos/${gh.owner}/${gh.repo}/pulls?state=open&sort=updated&direction=desc&per_page=30&head=${encodeURIComponent(`${gh.owner}:${head}`)}${base ? `&base=${encodeURIComponent(base)}` : ""}`)) || [];
 }
 
 async function getPullRequest(gh, token, number) {
@@ -125,6 +133,6 @@ function parsePrNumber(text) {
 }
 
 module.exports = {
-  parseRemote, webBase, session, GitHubError, findPullRequests, getPullRequest,
+  parseRemote, webBase, session, GitHubError, findPullRequests, listOpenPullRequests, getPullRequest,
   postComment, postCommentFull, updateComment, postLineComment, parsePrNumber, safeMarkdown
 };
