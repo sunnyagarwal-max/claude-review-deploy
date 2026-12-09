@@ -14,6 +14,7 @@ const os = require("os");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const core = require("./review-core");
+const prReview = require("./pr-review");
 const {
   CancelledError, GATE_FILE, resolveRulesPath, describeRules, componentOf, collectFiles,
   relPath, isInside, normPath, readGate, codeComponentsIn, isCodeComponent, inPackageDir
@@ -106,6 +107,14 @@ function activate(context) {
     vscode.commands.registerCommand("reviewDeploy.showLastReview", (uri, uris) => showLastReview(context, uri, uris)),
     vscode.commands.registerCommand("reviewDeploy.changeModel", () => changeModel())
   );
+  prReview.register(context, {
+    cfg, workspaceRoot, reviewSettings, handleError, writePdfFromHtml, esc, lineDiff, toLines, fenced,
+    // The PR chat uses the same model and effort as the review chat.
+    chatSettings: () => {
+      const c = chatModelSettings(workspaceRoot());
+      return { ...reviewSettings(), model: c.model, effort: c.effort };
+    }
+  });
   refreshReviewedPaths();
   saveSettingsForCli();
   refreshInstalledCliGate(context);
@@ -2966,14 +2975,19 @@ function removeWhenFree(dir, attempt = 0) {
   }
 }
 
-async function writePdfReport(state, outPath) {
+function writePdfReport(state, outPath) {
+  return writePdfFromHtml(renderHtml(null, state, { forExport: true }), outPath);
+}
+
+/** Print a standalone HTML page to PDF with headless Edge/Chrome (also used by PR review reports). */
+async function writePdfFromHtml(html, outPath) {
   const browser = pdfBrowserExecutable();
   if (!browser) throw new Error("PDF_BROWSER_NOT_FOUND");
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "review-deploy-pdf-"));
   const htmlPath = path.join(work, "report.html");
   const tmpPdf = path.join(work, "report.pdf");
-  fs.writeFileSync(htmlPath, renderHtml(null, state, { forExport: true }), "utf8");
+  fs.writeFileSync(htmlPath, html, "utf8");
 
   const args = [
     "--headless=new",
