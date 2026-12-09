@@ -1,11 +1,14 @@
 # Changelog
 
-## 0.3.0
+## 0.4.0
 
 - **Source → target in the status bar**: the last source and target branches you picked (or `prSourceBranch` / `prTargetBranch` from the settings) are always shown in the status bar, e.g. `dev → qa #42`. Click it to review a pull request. In steps 1/2 and 2/2 the default branch is already typed in the input box and selected, so Enter takes it (clear the text to see every branch). Step 1/2 also offers the last source → target pair first, so you can review the same branches again in one click.
 - **Several pull requests for the same branches**: when you start a PR review and you're signed in to GitHub, the open pull requests from the source into the target branch are looked up. If there is more than one, you're asked which one the review is for. Comments and the report are then posted on that pull request, and the panel and report header link to it (**PR #42**). The next question, whether to continue the last review or start a new one, is then only about earlier reviews of that pull request, never about reviews of other pull requests between the same branches. A re-review keeps its pull request.
 - **Chat summary in the report**: **📝 Add chat summary to report** under the PR review chat lets you choose which questions and answers to include (all are ticked; untick the ones to leave out). Claude summarises only those for the developer, and the summary goes into the report under **Chat summary**, with the questions it covers, in the PDF/HTML/Markdown report, the `.json` and the report posted on the pull request. You can edit its title and text, or remove it, in the panel. Summaries stay when you start a new chat, so each chat can add its own.
 - **↻ New chat** in the PR review chat (beside the title and under the input) clears the earlier questions and answers. Comments already added to the report stay.
+
+## 0.3.0
+
 - **User stories from Jira or Asana**: link the story a pull request implements, from Jira Cloud, Jira Server / Data Center or Asana, and pick the project it's in. Claude checks the changes against the story's description, acceptance criteria, subtasks and comments, criterion by criterion, and treats later comments as changes to the requirement. Jira keys in the branch name and commits are suggested. Stories stay linked for re-reviews and are read again then, and reports link to them. Tokens are kept in your OS keychain. With several stories linked, **Check the changes against all stories** gives one answer: a section per story, the overall result, conflicts between the stories and changes that belong to none of them. Checking against a story starts a new chat, so a re-check isn't mixed with the earlier answers. The panel shows the connected Jira / Asana account and its project beside the **Link user story** button. New command: **Connect Jira or Asana**.
 
 ## 0.2.1
