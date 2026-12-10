@@ -456,7 +456,7 @@ async function startPrReview(opts = {}) {
       async (progress, token) => {
         progress.report({ message: `${changes.blocks.length} changed file(s)${changes.usage.entries.length ? `, ${changes.usage.entries.length} method(s) checked for use` : ""}` });
         const message = pr.buildPrMessage({
-          info, author, blocks: changes.blocks, rules, instructions, usage: changes.usage.text,
+          info, author, blocks: changes.blocks, files: changes.files, rules, instructions, usage: changes.usage.text,
           previous: previous ? reportItems(previous) : [],
           rejected: previous ? previous.findings.filter((f) => f.excluded) : []
         });
@@ -554,12 +554,16 @@ function buildState({ root, repo, info, author, changes, review, rules, instruct
   const findings = review.findings.map((f) => {
     const file = fileByPath.get(f.file);
     const changedBy = file && (file.addedBy[f.line] || nearestAuthor(file, f.line));
+    // About unchanged code (not on or right next to a line this PR adds): the PR doesn't cause it, so it
+    // starts left out of the report. The reviewer can still tick it.
+    const unchangedCode = aboutUnchangedCode(file, f.line);
     return {
       ...f,
       id: n++,
       changedBy: changedBy ? authorName(info, changedBy) : author ? `${author.name} <${author.email}>` : "",
       onChangedLine: Boolean(file && file.addedLines.includes(f.line)),
-      excluded: rejectedKeys.has(core.findingKey(f)),
+      unchangedCode,
+      excluded: rejectedKeys.has(core.findingKey(f)) || unchangedCode,
       note: ""
     };
   });
@@ -640,6 +644,17 @@ function buildState({ root, repo, info, author, changes, review, rules, instruct
 
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 const countBy = (arr) => arr.reduce((m, k) => ((m[k] = (m[k] || 0) + 1), m), {});
+
+/**
+ * True when a finding cites a line of a changed file that is more than 2 lines from every line the pull
+ * request adds: it's about unchanged context code. Not for file-level findings (line 0) or files with
+ * only removed lines (findings about removals cite the nearest line).
+ */
+function aboutUnchangedCode(file, line) {
+  const added = (file && file.addedLines) || [];
+  if (!(line > 0) || !added.length) return false;
+  return !added.some((n) => Math.abs(n - line) <= 2);
+}
 
 function nearestAuthor(file, line) {
   let best;
@@ -1594,7 +1609,7 @@ function chatLogHtml(s) {
 const CHAT_STARTERS = [
   ["✔ Check against a requirement", "Requirement:\n<paste the user story / acceptance criteria here>\n\nDo the changes in this pull request implement the requirement completely and correctly? Go through each acceptance criterion and tell me what is missing."],
   ["🔍 Unused methods", "Which methods or functions added in this pull request are not used anywhere? For example Apex methods the LWC/Aura components never call, or handlers the template never binds."],
-  ["⚡ Functional impact", "What is the functional impact of these changes? What behaviour changes for users, which existing features or callers could be affected, and what could break?"],
+  ["⚡ Functional impact", "What is the functional impact of the lines this pull request adds or removes (not the unchanged code around them)? What behaviour changes for users, which existing features or callers could be affected, and what could break because of these changes?"],
   ["🧪 What to test in QA", "What should be tested in QA for this pull request? Give me test scenarios, including negative and bulk cases."]
 ];
 
@@ -2052,7 +2067,7 @@ async function sendToDeveloper(state) {
         detail: "Paste into the pull request comment, Teams, Slack or Jira.",
         id: "copy"
       },
-      { label: "$(save) Save report file", detail: "PDF, HTML, Markdown or JSON.", id: "save" }
+      { label: "$(save) Save report file", detail: "One file: PDF, HTML, Markdown or JSON (pick JSON for a report the developer can open in VS Code).", id: "save" }
     ],
     { title: `Send the review of ${state.head} → ${state.base} to the developer` }
   );
@@ -2075,7 +2090,7 @@ async function sendToDeveloper(state) {
     ignoreFocusOut: true
   });
   if (addr === undefined) return;
-  const saved = await saveReport(state, { quiet: true });
+  const saved = await saveReport(state, { quiet: true, withJson: true });
   if (!saved) return;
   const files = [saved.main, saved.json].filter(Boolean).map((p) => path.basename(p));
   openMail(addr, emailSubject(report), emailBody(report, files));
@@ -2150,10 +2165,11 @@ function openMail(to, subject, body) {
 }
 
 /**
- * Save the report. A .json copy is always written next to it, so the developer can open it in VS Code.
+ * Save the report in the format picked (PDF, HTML, Markdown or JSON): one file. With { withJson: true }
+ * (emailing the developer) a .json copy is also written next to it, so the developer can open it in VS Code.
  * Returns { main, json } or undefined if cancelled / failed.
  */
-async function saveReport(state, { quiet = false } = {}) {
+async function saveReport(state, { quiet = false, withJson = false } = {}) {
   const report = buildReport(state);
   const slug = `${state.head}-to-${state.base}${state.author ? `-${state.author.name}` : ""}`.replace(/[^\w.-]+/g, "_").slice(0, 80);
   const stamp = new Date(state.reviewedAt).toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
@@ -2166,9 +2182,9 @@ async function saveReport(state, { quiet = false } = {}) {
   if (!target) return undefined;
   let main = target.fsPath;
   const ext = path.extname(main).toLowerCase();
-  const json = ext === ".json" ? main : main.slice(0, main.length - ext.length) + ".json";
+  const json = ext === ".json" ? main : withJson ? main.slice(0, main.length - ext.length) + ".json" : undefined;
   try {
-    fs.writeFileSync(json, JSON.stringify(report, null, 2), "utf8");
+    if (json) fs.writeFileSync(json, JSON.stringify(report, null, 2), "utf8");
     if (ext === ".pdf") {
       try {
         await vscode.window.withProgress(
@@ -2190,7 +2206,7 @@ async function saveReport(state, { quiet = false } = {}) {
   if (!quiet) {
     markSent(state, `saved ${path.extname(main).slice(1).toUpperCase()}`, "");
     vscode.window
-      .showInformationMessage(`Report saved: ${path.basename(main)}${main !== json ? ` (+ ${path.basename(json)} for VS Code)` : ""}`, "Open", "Reveal in Explorer")
+      .showInformationMessage(`Report saved: ${path.basename(main)}${json && main !== json ? ` (+ ${path.basename(json)} for VS Code)` : ""}`, "Open", "Reveal in Explorer")
       .then((p) => {
         if (p === "Open") {
           if (/\.(pdf|html?)$/i.test(main)) vscode.env.openExternal(vscode.Uri.file(main));
@@ -2198,7 +2214,7 @@ async function saveReport(state, { quiet = false } = {}) {
         } else if (p === "Reveal in Explorer") vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(main));
       });
   }
-  return { main, json: main === json ? undefined : json };
+  return { main, json: json && main !== json ? json : undefined };
 }
 
 // --- Developer side: open a report ------------------------------------------------------
@@ -2603,7 +2619,9 @@ function renderReviewPanel(webview, s, view = {}) {
   const findings = sorted
     .map((f) => `<details class="item${f.excluded ? " excluded" : ""}" id="f${f.id}"${f.excluded ? "" : " open"}>
       <summary><span class="sev ${sevOf(f)}">${esc(sevOf(f))}</span><span class="title">${esc(f.title)}</span>
-        ${notFixedTag(f)}<span class="tag${f.category === "reviewer" ? " reviewer" : ""}">${esc(f.category.replace(/_/g, " "))}</span>${f.onChangedLine ? "" : `<span class="tag" title="The cited line isn't one of the changed lines">near change</span>`}</summary>
+        ${notFixedTag(f)}<span class="tag${f.category === "reviewer" ? " reviewer" : ""}">${esc(f.category.replace(/_/g, " "))}</span>${f.unchangedCode
+          ? `<span class="tag" title="This is about code the pull request doesn't change (more than 2 lines from any changed line), so it was left out of the report. Tick it to include it.">unchanged code</span>`
+          : f.onChangedLine ? "" : `<span class="tag" title="The cited line isn't one of the changed lines">near change</span>`}</summary>
       <div class="body">
         ${locHtml(f, true)}${f.changedBy ? `<span class="who"> · changed by ${esc(f.changedBy)}</span>` : ""}
         ${notFixedNote(f)}
