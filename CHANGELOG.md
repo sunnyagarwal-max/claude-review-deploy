@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- **PR reviews and the PR chat judge only what the pull request changes.** The unchanged lines shown around each change (`prContextLines`) are only there so Claude understands the change. Claude no longer says the functionality breaks, or suggests review points, because of problems that were already in that unchanged code. A change with no functional effect (a debug line, a comment, formatting) is answered with "No functional change". Claude is also told exactly how many lines the pull request adds and removes in each file.
+- Claude findings about unchanged code (more than 2 lines from any changed line) start unticked, tagged **unchanged code**. Tick one to include it in the report.
+- Files in `.review-deploy/` (the extension's own records, such as `deploy-gate.json`) are no longer reviewed as part of a pull request.
+- **Save Report saves one file**, in the format you pick (PDF, HTML, Markdown or JSON), instead of always adding a `.json` copy. **Send to Developer → Email the developer** still saves the `.json` copy too, so the developer can open the report in VS Code with **Open PR Review Report**.
+
 ## 0.4.0
 
 - **Source → target in the status bar**: the last source and target branches you picked (or `prSourceBranch` / `prTargetBranch` from the settings) are always shown in the status bar, e.g. `dev → qa #42`. Click it to review a pull request. In steps 1/2 and 2/2 the default branch is already typed in the input box and selected, so Enter takes it (clear the text to see every branch). Step 1/2 also offers the last source → target pair first, so you can review the same branches again in one click.

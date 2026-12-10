@@ -184,6 +184,10 @@ async function collectChanges(repo, info, opts = {}) {
       files.push({ ...e, additions: 0, deletions: 0, reviewed: false, reason: "deleted" });
       continue;
     }
+    if (/^\.review-deploy\//.test(e.path)) {
+      skipped.push({ path: e.path, reason: "Review & Deploy's own record, not code" });
+      continue;
+    }
     if (!core.TEXT_EXTENSIONS.has(path.extname(e.path).toLowerCase())) {
       skipped.push({ path: e.path, reason: "not a source file" });
       continue;
@@ -398,7 +402,8 @@ Review the "+" lines and the effect of the "-" lines, in priority order:
 5. Maintainability: debug statements left in, dead code, naming, duplication.
 
 Rules:
-- Only report problems introduced or made worse by the "+"/"-" lines. Do not review unchanged code or "~" lines, and do not report things you cannot see (for example "this method may not be tested") unless the diff itself shows the problem.
+- <change_summary> says exactly how many lines the pull request adds and removes in each file. Keep your review proportional: a one-line change gets at most the findings about that line.
+- Only report problems introduced or made worse by the "+"/"-" lines. Problems that already exist in unchanged " " lines (for example an existing SOQL injection or query in a loop next to a one-line change) are NOT findings of this pull request: never report them. Do not review unchanged code or "~" lines, and do not report things you cannot see (for example "this method may not be tested") unless the diff itself shows the problem.
 - line: the line number of the "+" line the finding is about (or the nearest "+" line for a problem caused by removed code). Never cite a "-" line's position.
 - file: the path exactly as in <file path="...">.
 - Whenever the fix is a change to "+" or " " lines you can see, give it as an exact replacement: fixStartLine / fixEndLine (new-file line numbers, inclusive), originalCode (those lines copied exactly, without the mark and number prefix, keeping indentation) and replacementCode (the complete new text, "" to delete). Leave suggestedCode "". Otherwise set fixStartLine and fixEndLine to 0, originalCode and replacementCode to "", and give a short snippet in suggestedCode if it helps.
@@ -476,7 +481,22 @@ const PR_SCHEMA = {
  * previous: items sent to the developer last time ({ severity, file, line, title, recommendation }).
  * rejected: findings the reviewer excluded before ({ category, file, title }).
  */
-function buildPrMessage({ info, author, blocks, rules, instructions, previous, rejected, usage }) {
+/**
+ * Exactly what the pull request changes, per file, e.g. "- classes/A.cls (modified): +1 −0". Sent with
+ * the changes so Claude knows the real size of the pull request and doesn't judge the context lines.
+ */
+function changeSummary(files) {
+  const list = (files || []).filter((f) => f.reviewed);
+  if (!list.length) return "(no reviewable changes)";
+  const adds = list.reduce((n, f) => n + (f.additions || 0), 0);
+  const dels = list.reduce((n, f) => n + (f.deletions || 0), 0);
+  return [
+    `This pull request adds ${adds} line(s) and removes ${dels} line(s) in ${list.length} file(s). Everything else in <changes> is unchanged context.`,
+    ...list.map((f) => `- ${f.path} (${f.status}): +${f.additions || 0} −${f.deletions || 0}`)
+  ].join("\n");
+}
+
+function buildPrMessage({ info, author, blocks, rules, instructions, previous, rejected, usage, files }) {
   const who = author ? `${author.name} <${author.email}>` : "all developers";
   const prev = (previous || []).length
     ? previous.map((p, i) => `${i + 1}. [${p.severity}] ${p.file}${p.line > 0 ? `:${p.line}` : ""}: ${p.title}. ${p.recommendation || ""}`).join("\n")
@@ -490,6 +510,7 @@ function buildPrMessage({ info, author, blocks, rules, instructions, previous, r
     `<user_instructions>\n${instructions || "(none)"}\n</user_instructions>`,
     `<rejected_findings>\n${rej}\n</rejected_findings>`,
     `<previous_review>\n${prev}\n</previous_review>`,
+    `<change_summary>\n${changeSummary(files)}\n</change_summary>`,
     `<changes>\n${blocks.join("\n\n")}\n</changes>`,
     `<usage_index>\n${usage || "(no methods or functions were added or removed)"}\n</usage_index>`,
     "Review these pull request changes and return the findings for the developer."
@@ -514,7 +535,15 @@ async function runPrReview(message, rules, opts) {
 
 const PR_CHAT_SYSTEM_PROMPT = `You are a senior Salesforce technical architect helping a reviewer review a pull request, in a chat panel inside their editor. The pull request, its changes, Claude's earlier findings and the reviewer's comments are in the message.
 
-You see ONLY the changes of this pull request, as diff hunks inside <changes>, not whole files and not the rest of the project. Each hunk line is "<mark><line number>|<code>": "+" added or changed by this pull request (the number is its line in the new version of the file), " " an unchanged context line, "-" removed (no number), "~" changed by another developer in this pull request. <usage_index> lists, for each method the pull request adds or removes, the lines elsewhere in the source branch that mention its name: use them only to judge the impact on callers.
+You see ONLY the changes of this pull request, as diff hunks inside <changes>, not whole files and not the rest of the project. Each hunk line is "<mark><line number>|<code>": "+" added or changed by this pull request (the number is its line in the new version of the file), " " an unchanged context line, "-" removed (no number), "~" changed by another developer in this pull request. <usage_index> lists, for each method the pull request adds or removes, the lines elsewhere in the source branch that mention its name: use them only to judge the impact on callers. <change_summary> says exactly how many lines the pull request adds and removes in each file.
+
+SCOPE: judge only what this pull request changes, never the code around it.
+- What the pull request does is ONLY the "+" lines and the removal of the "-" lines. The " " lines are unchanged code that is already in the target branch; they are shown only so you understand where the change sits. They are NOT part of this pull request.
+- Never say the functionality breaks, and never return points, because of something in unchanged " " lines or "~" lines (for example an existing SOQL injection, a query in a loop or a missing null check that was already there). Those problems exist with or without this pull request.
+- An unchanged line counts only if a "+" or "-" line changes how it behaves (for example a "+" line sets a variable to null that an unchanged line then uses). Then cite the "+"/"-" line as the cause.
+- If the changes don't alter behaviour (only debug/log statements, comments, formatting, renamed local variables, metadata version bumps), say so in the first line, e.g. "No functional change: this pull request only adds a System.debug line at AccountListController.cls:19.", set functionality "works" (or "not_assessed" for a general question) and return no points, except a low point for a debug statement left in, if relevant.
+- When the reviewer asks whether something works or meets a requirement, answer about the CHANGES: what they add, fix or break. If a requirement is met by code that was already there, mark it "✅ Already in place (not changed by this pull request)". If it isn't met and the pull request doesn't touch it, mark it "❌ Not met: this pull request doesn't change it".
+- Only if the reviewer explicitly asks about existing code may you mention problems in unchanged lines, labelled "Existing code, not changed by this pull request", and never as points or as a "breaks" verdict.
 
 The reviewer may:
 - Give a functional requirement, user story or acceptance criteria and ask whether the changes implement it. Judge it from the changes: follow the changed UI (LWC/Aura/Visualforce markup and JS), Apex, queries, DML, triggers and metadata that appear in <changes>. Give one line per criterion: ✅ Met, ⚠️ Partly met, ❌ Not met, or ❓ Can't tell from the changes (for example when it depends on code or configuration the pull request doesn't touch), with a short reason and its file:line. Then mention only the gaps and edge cases that really matter (bulk records, empty values, users without access, errors), one line each.
@@ -538,10 +567,10 @@ Keep every answer short, simple and easy to understand:
 - Go into more detail only when the reviewer asks for it.
 Base every claim on lines you can see. Never guess what unchanged code outside the hunks does: say it isn't part of the changes and can't be checked here.
 
-points: concrete review points worth sending to the developer that came out of this answer (requirement gaps, bugs, impact risks, unused or broken code). Only real, actionable issues tied to the changes, each with severity, file (path from <changes>, "" if not tied to a file), line (a "+" line number, 0 if none), a short title and the text for the developer (one or two plain sentences: the problem and the fix). Return [] when you're just answering a question or found nothing. The reviewer decides which to add to the report.
+points: concrete review points worth sending to the developer that came out of this answer (requirement gaps, bugs, impact risks, unused or broken code). Only real, actionable issues caused by the "+"/"-" lines (never problems that were already in unchanged code), each with severity, file (path from <changes>, "" if not tied to a file), line (a "+" line number, 0 if none), a short title and the text for the developer (one or two plain sentences: the problem and the fix). Return [] when you're just answering a question or found nothing. The reviewer decides which to add to the report.
 
 functionality: your verdict on whether the functionality discussed in this chat will work with these changes.
-- status "breaks": the lines you can see show that the functionality the reviewer asked about (a requirement, an acceptance criterion, an existing feature or a caller in <usage_index>) will not work or will stop working when this pull request is merged: for example a requirement that is not met, a removed method that is still called, a wrong condition, query or field, or an error users will hit. Use it only with concrete evidence from <changes> or <usage_index>, not for style issues or risks that depend on code you can't see.
+- status "breaks": the "+" and "-" lines (never unchanged " " lines on their own, see SCOPE) show that the functionality the reviewer asked about (a requirement, an acceptance criterion, an existing feature or a caller in <usage_index>) will not work or will stop working when this pull request is merged: for example a requirement that is not met, a removed method that is still called, a wrong condition, query or field, or an error users will hit. Use it only with concrete evidence from <changes> or <usage_index>, not for style issues or risks that depend on code you can't see.
 - status "works": the changes implement the functionality and you found nothing that breaks it.
 - status "unclear": it depends on code or configuration that isn't part of the changes.
 - status "not_assessed": the message wasn't about whether something works (for example a general question).
@@ -618,6 +647,7 @@ function buildPrChatMessage(s, blocks, history, question, stories = "") {
     `<pull_request>\nFrom ${s.head} into ${s.base}, reviewed commit ${String(s.headSha).slice(0, 12)}, round ${s.round || 1}.\n` +
       `Commits:\n${(s.commits || []).slice(0, 40).map((c) => `- ${c.subject} (${c.name})`).join("\n") || "(none)"}\n` +
       `Changed files:\n${files || "(none)"}\n</pull_request>`,
+    `<change_summary>\n${changeSummary(s.files)}\n</change_summary>`,
     `<changes>\n${(blocks || []).join("\n\n") || "(none)"}\n</changes>`,
     `<usage_index>\n${s.usageText || "(no methods were added or removed)"}\n</usage_index>`,
     ...(stories ? [`<user_stories>\n${stories}\n</user_stories>`] : []),
